@@ -84,9 +84,97 @@ def pick_dtype():
     if want == "fp16":
         return torch.float16
     if torch.cuda.is_available():
-        major, _ = torch.cuda.get_device_capability(0)
-        return torch.bfloat16 if major >= 8 else torch.float16
+        return torch.bfloat16 if _supports_bf16() else torch.float16
     return torch.float32
+
+
+def _install_t4_bf16_sdpa():
+    """Em GPUs pre-Ampere (ex.: T4 sm_75), executa SDPA bf16 via kernel mem_efficient em fp16 para evitar fallback O(N^2) OOM."""
+    import sys
+    import torch
+    import torch.nn.functional as F
+
+    if not torch.cuda.is_available():
+        return
+    major, _ = torch.cuda.get_device_capability(0)
+    if major >= 8:
+        return
+    if getattr(F.scaled_dot_product_attention, "_h3_t4_sdpa", False):
+        return
+
+    orig_sdpa = F.scaled_dot_product_attention
+
+    def _t4_bf16_sdpa(query, key, value, attn_mask=None, dropout_p=0.0, is_causal=False, scale=None, **kwargs):
+        if (
+            isinstance(query, torch.Tensor)
+            and isinstance(key, torch.Tensor)
+            and isinstance(value, torch.Tensor)
+            and query.is_cuda
+            and query.dtype == torch.bfloat16
+            and query.numel() > 0
+            and key.numel() > 0
+            and value.numel() > 0
+        ):
+            qk_max_t = torch.maximum(query.detach().abs().max(), key.detach().abs().max()).float()
+            v_max_t = value.detach().abs().max().float()
+            qk_max, v_max = torch.stack((qk_max_t, v_max_t)).tolist()
+
+            eff_scale = scale
+            if qk_max > 16384.0:
+                qk_scale = qk_max / 16384.0
+                q16 = (query / qk_scale).to(torch.float16)
+                k16 = (key / qk_scale).to(torch.float16)
+                base_scale = (1.0 / math.sqrt(query.shape[-1])) if scale is None else float(scale)
+                eff_scale = base_scale * (qk_scale * qk_scale)
+            else:
+                q16 = query.to(torch.float16)
+                k16 = key.to(torch.float16)
+
+            v_scale = None
+            if v_max > 16384.0:
+                v_scale = v_max / 16384.0
+                v16 = (value / v_scale).to(torch.float16)
+            else:
+                v16 = value.to(torch.float16)
+
+            mask16 = attn_mask
+            if isinstance(attn_mask, torch.Tensor) and attn_mask.is_floating_point() and attn_mask.dtype != torch.float16:
+                mask16 = attn_mask.to(torch.float16)
+
+            out = orig_sdpa(
+                q16,
+                k16,
+                v16,
+                attn_mask=mask16,
+                dropout_p=dropout_p,
+                is_causal=is_causal,
+                scale=eff_scale,
+                **kwargs,
+            )
+            if v_scale is not None:
+                return (out.float() * v_scale).to(torch.bfloat16)
+            return out.to(torch.bfloat16)
+
+        return orig_sdpa(
+            query,
+            key,
+            value,
+            attn_mask=attn_mask,
+            dropout_p=dropout_p,
+            is_causal=is_causal,
+            scale=scale,
+            **kwargs,
+        )
+
+    _t4_bf16_sdpa._h3_t4_sdpa = True
+    F.scaled_dot_product_attention = _t4_bf16_sdpa
+    for mod in list(sys.modules.values()):
+        try:
+            if getattr(mod, "scaled_dot_product_attention", None) is orig_sdpa:
+                setattr(mod, "scaled_dot_product_attention", _t4_bf16_sdpa)
+        except Exception:
+            pass
+    print("[H3Engine] SDPA T4 bf16->fp16 mem_efficient ativo (sem fallback O(N^2)).", flush=True)
 
 
 def _build_regular_hadamard(size: int, device, dtype):
@@ -1550,6 +1638,8 @@ class H3Engine:
         from diffusers import ModularPipeline
 
         dtype = pick_dtype()
+        if dtype == torch.bfloat16:
+            _install_t4_bf16_sdpa()
         exec_dev = torch.device("cuda:0") if torch.cuda.is_available() else torch.device("cpu")
         self._unload()
 
@@ -1708,6 +1798,8 @@ class H3Engine:
         from diffusers import ComponentsManager, ModularPipeline
 
         dtype = pick_dtype()
+        if dtype == torch.bfloat16:
+            _install_t4_bf16_sdpa()
         kw = {}
         if self.offload == "auto":
             self.manager = ComponentsManager()
