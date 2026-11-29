@@ -69,7 +69,15 @@ def pick_dtype():
         return torch.float16
     if torch.cuda.is_available():
         major, _ = torch.cuda.get_device_capability(0)
-        return torch.bfloat16 if major >= 8 else torch.float16
+        if major >= 8:
+            return torch.bfloat16
+        try:
+            if torch.cuda.is_bf16_supported(including_emulation=True):
+                return torch.bfloat16
+        except TypeError:
+            if getattr(torch.cuda, "is_bf16_supported", lambda: False)():
+                return torch.bfloat16
+        return torch.float16
     return torch.float32
 
 
@@ -222,8 +230,8 @@ def _dequantize_nvfp4(qx, weight_scale, weight_scale_2, out_features: int, in_fe
         _NVFP4_LUT_CACHE[key] = lut
 
     lo = qx & 0x0F
-    hi = qx >> 4
-    unpacked = torch.stack([hi, lo], dim=-1).view(out_features, in_features).long()
+    hi = (qx >> 4) & 0x0F
+    unpacked = torch.stack([lo, hi], dim=-1).view(out_features, in_features).long()
     vals = lut[unpacked].reshape(out_features, -1, 16)
     unblocked = _nvfp4_from_blocked(weight_scale, out_features, in_features // 16)
     total_scale = weight_scale_2.to(dtype) * unblocked.to(dtype)
@@ -1322,6 +1330,8 @@ def _lora_targets(transformer, filename):
         else:
             targets = [(name, up)]
         for target, up_weight in targets:
+            if target.startswith("time_embedder.") and hasattr(getattr(transformer, "time_embedder", None), "adaln_t_table"):
+                continue
             module = modules.get(target)
             if (module is None or getattr(module, "in_features", None) != down.shape[1]
                     or getattr(module, "out_features", None) != up_weight.shape[0]):
@@ -1568,6 +1578,15 @@ class H3Engine:
         progress(0.08, "codificando prompt…")
         pipe, state = self._run_stage_blocks(pipe, state, stages["text"])
         _move_pipeline_state(state, torch.device("cpu"))
+        for k in ("prompt_embeds", "text_embeds", "encoder_hidden_states"):
+            t = state.values.get(k)
+            if isinstance(t, torch.Tensor) and t.numel() > 0:
+                tf = t.float()
+                print(
+                    f"[H3Engine] {k}: shape={tuple(t.shape)} dtype={t.dtype} "
+                    f"min={tf.min().item():.3g} max={tf.max().item():.3g} finite={torch.isfinite(tf).all().item()}",
+                    flush=True,
+                )
 
         pipe.update_components(text_encoder=None)
         self._free_gpu()
@@ -1614,6 +1633,15 @@ class H3Engine:
             progress(0.25, "gerando vídeo + áudio…")
             pipe, state = self._run_stage_blocks(pipe, state, stages["denoise"])
         _move_pipeline_state(state, torch.device("cpu"))
+        for k in ("latents", "audio_latents"):
+            t = state.values.get(k)
+            if isinstance(t, torch.Tensor) and t.numel() > 0:
+                tf = t.float()
+                print(
+                    f"[H3Engine] {k}: shape={tuple(t.shape)} dtype={t.dtype} "
+                    f"min={tf.min().item():.3g} max={tf.max().item():.3g} finite={torch.isfinite(tf).all().item()}",
+                    flush=True,
+                )
 
         pipe.update_components(**{transformer_name: None})
         del tr
@@ -1851,10 +1879,18 @@ class H3Engine:
         out_dir.mkdir(parents=True, exist_ok=True)
         name = f"{job['id']}.mp4"
         video_frames = results["videos"][0]
+        if hasattr(video_frames, "detach"):
+            video_frames = video_frames.detach().float().cpu()
         audio_tensor = results["audio"][0] if results.get("audio") is not None else None
         if audio_tensor is not None and hasattr(audio_tensor, "detach"):
-            audio_tensor = audio_tensor.detach().cpu()
+            audio_tensor = audio_tensor.detach().float().cpu()
         sr = results.get("sampling_rate")
+        if audio_tensor is not None and hasattr(audio_tensor, "numel") and audio_tensor.numel() > 0:
+            print(
+                f"[H3Engine] Áudio exportado: shape={tuple(audio_tensor.shape)} sr={sr} "
+                f"min={audio_tensor.min().item():.3g} max={audio_tensor.max().item():.3g}",
+                flush=True,
+            )
         try:
             from diffusers.utils.export_utils import encode_video
 
