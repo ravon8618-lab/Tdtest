@@ -145,9 +145,9 @@ export function StudioView({
   );
   const effectiveLastFrame = !isStartFrameOnlyModel && useEndFrame ? lastFrame : null;
   const promptIssues = inspectH3Prompt(prompt, mode, seconds, Boolean(firstFrame), Boolean(effectiveLastFrame));
-  const modelIsTurbo = Boolean(selectedModel?.id && /turbo/i.test(selectedModel.id));
+  const modelIsTurbo = Boolean(selectedModel?.id && /(?:turbo|fused|dmad|pdmd)/i.test(selectedModel.id));
   const conflictingTurboLoras = h3Video
-    ? loras.filter((item) => item.scale !== 0 && /(?:turbo|lightx2v)/i.test(item.source))
+    ? loras.filter((item) => item.scale !== 0 && /(?:turbo|lightx2v|dmad|pdmd)/i.test(item.source))
     : [];
   const hasTurboConflict = modelIsTurbo && conflictingTurboLoras.length > 0;
 
@@ -1260,7 +1260,7 @@ export function StudioView({
             </div>
             <button
               type="button"
-              onClick={() => setLoras((items) => items.filter((item) => !/(?:turbo|lightx2v)/i.test(item.source)))}
+              onClick={() => setLoras((items) => items.filter((item) => !/(?:turbo|lightx2v|dmad|pdmd)/i.test(item.source)))}
               className="self-start px-2.5 py-1 rounded-md bg-amber-600 hover:bg-amber-700 text-white font-medium cursor-pointer"
             >
               Remover LoRA Turbo conflitante

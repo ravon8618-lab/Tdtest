@@ -2219,6 +2219,10 @@ class Wan2GPH3Engine:
 
     def _models(self) -> dict[str, Path]:
         models = _scan_safetensors_recursive(self.models_dir, exclude_non_dit=True)
+        extra_dir = Path(self.store_dir) / "models" / "diffusion_models"
+        if extra_dir.is_dir():
+            for rel, path in _scan_safetensors_recursive(extra_dir, exclude_non_dit=True).items():
+                models.setdefault(rel, path)
         if self.dit_file:
             cand = Path(self.dit_file)
             if not cand.is_absolute():
@@ -2246,11 +2250,16 @@ class Wan2GPH3Engine:
         return next(iter(models))
 
     def _local_loras(self) -> dict[str, Path]:
-        return _scan_safetensors_recursive(self.lora_dir, exclude_non_dit=False)
+        loras = _scan_safetensors_recursive(self.lora_dir, exclude_non_dit=False)
+        extra_dir = Path(self.store_dir) / "models" / "loras"
+        if extra_dir.is_dir():
+            for rel, path in _scan_safetensors_recursive(extra_dir, exclude_non_dit=False).items():
+                loras.setdefault(rel, path)
+        return loras
 
     def _is_turbo_ckpt(self, model_id: str) -> bool:
         low = model_id.lower()
-        return "turbo" in low or "fused" in low
+        return any(tag in low for tag in ("turbo", "fused", "dmad", "pdmd"))
 
     def _model_type_for(self, model_id: str, mode: str) -> str:
         low = model_id.lower()
@@ -2265,7 +2274,8 @@ class Wan2GPH3Engine:
             low = name.lower()
             is_ref = "ref2va" in low or (name == default_id and self.custom_base == "ref2va")
             modes = ["ref2va"] if is_ref else ["t2va", "fl2va"]
-            steps = self.default_steps if name == default_id else (8 if ("turbo" in low or "8step" in low or "v18" in low) else 4)
+            default_ckpt_steps = 4 if ("4step" in low or "dmad" in low or "pdmd" in low) else 8
+            steps = self.default_steps if name == default_id else default_ckpt_steps
             model_list.append({"id": name, "modes": modes, "steps": steps})
         local_loras = list(self._local_loras())
         preset_loras = [k for k in _W2G_LORA_CATALOG if k not in local_loras]
@@ -3514,7 +3524,9 @@ class Wan2GPH3Engine:
         frames = snap_frames(p.get("seconds") or 5)
         p["frames"] = frames
 
-        steps = int(p.get("steps") or self.default_steps or (8 if ("turbo" in model_id.lower() or "8step" in model_id.lower() or "v18" in model_id.lower()) else 4))
+        low_ckpt = model_id.lower()
+        ckpt_default_steps = 4 if ("4step" in low_ckpt or "dmad" in low_ckpt or "pdmd" in low_ckpt) else 8
+        steps = int(p.get("steps") or (self.default_steps if model_id == self._default_model_id() else ckpt_default_steps) or ckpt_default_steps)
         p["steps"] = steps
 
         shift = float(p.get("video_shift") if p.get("video_shift") is not None else 12.0)
@@ -3558,12 +3570,18 @@ class Wan2GPH3Engine:
             and any(tag in str(item.get("source", "")).lower() for tag in ("turbo", "lightx2v", "pdmd", "dmad"))
             for item in user_loras
         )
-        if self.turbo_lora and not self._is_turbo_ckpt(model_id) and not user_has_turbo:
-            turbo_path = self.lora_dir / self.turbo_lora
-            if not turbo_path.is_file():
-                turbo_path = Path(self._fetch_lora(self.turbo_lora))
-            if turbo_path.is_file():
-                selections["turbo_distill"] = (str(turbo_path), 1.0)
+        if not self._is_turbo_ckpt(model_id) and not user_has_turbo:
+            if model_type == "minimax_h3_ref2va_pruned":
+                turbo_spec = "08443u0/05432::loras/minimax_h3_ref2v_turbo_8step_v1.0_768p_comfyui_bf16.safetensors"
+            else:
+                raw_turbo = self.turbo_lora or "loras/minimax_h3_fl2v_turbo_8step_v1.0_comfyui_bf16.safetensors"
+                turbo_spec = raw_turbo if ("::" in raw_turbo or raw_turbo.startswith(("http://", "https://")) or (self.lora_dir / raw_turbo).is_file()) else f"08443u0/05432::{raw_turbo}"
+            try:
+                turbo_path = Path(self._fetch_lora(turbo_spec))
+                if turbo_path.is_file():
+                    selections["turbo_distill"] = (str(turbo_path), 1.0)
+            except Exception as exc:
+                print(f"[Wan2GP] Aviso: não foi possível carregar LoRA turbo padrão ({exc}).", flush=True)
         if self._is_turbo_ckpt(model_id) and user_has_turbo:
             print("[Wan2GP] AVISO: LoRA Turbo/LightX2V empilhado sobre checkpoint já Turbo pode degradar vídeo e áudio.", flush=True)
 
