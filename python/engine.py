@@ -1677,15 +1677,22 @@ class H3Engine:
         progress(0.08, "codificando prompt…")
         pipe, state = self._run_stage_blocks(pipe, state, stages["text"])
         _move_pipeline_state(state, torch.device("cpu"))
-        for k in ("prompt_embeds", "text_embeds", "encoder_hidden_states"):
+        for k in ("prompt_embeds", "text_embeds", "encoder_hidden_states", "prompt_embeds_mask", "text_token_tags"):
             t = state.values.get(k)
             if isinstance(t, torch.Tensor) and t.numel() > 0:
-                tf = t.float()
-                print(
-                    f"[H3Engine] {k}: shape={tuple(t.shape)} dtype={t.dtype} "
-                    f"min={tf.min().item():.3g} max={tf.max().item():.3g} finite={torch.isfinite(tf).all().item()}",
-                    flush=True,
-                )
+                if t.is_floating_point():
+                    tf = t.float()
+                    print(
+                        f"[H3Engine] {k}: shape={tuple(t.shape)} dtype={t.dtype} "
+                        f"min={tf.min().item():.3g} max={tf.max().item():.3g} finite={torch.isfinite(tf).all().item()}",
+                        flush=True,
+                    )
+                else:
+                    print(
+                        f"[H3Engine] {k}: shape={tuple(t.shape)} dtype={t.dtype} "
+                        f"nonzero={int(t.bool().sum().item())}",
+                        flush=True,
+                    )
         if te_dtype != dtype:
             def _cast_to_dtype(obj):
                 if isinstance(obj, torch.Tensor) and obj.is_floating_point() and obj.dtype != dtype:
@@ -1725,7 +1732,30 @@ class H3Engine:
 
         # 3. Denoising com checkpoint MiniMax-H3 / Dasiwa / PinkCherry / 10Eros
         model_name = checkpoint.name if checkpoint else self.repo
-        print(f"[H3Engine] Estágio 3/4: Denoise ({model_name})", flush=True)
+        v_shift = getattr(getattr(pipe, "scheduler", None), "config", None)
+        v_shift_val = params.get("video_shift") if params.get("video_shift") is not None else getattr(v_shift, "shift", None)
+        a_shift = getattr(getattr(pipe, "audio_scheduler", None), "config", None)
+        a_shift_val = params.get("audio_shift") if params.get("audio_shift") is not None else getattr(a_shift, "shift", None)
+        lora_desc = ", ".join(f"{Path(p).name}@{s}" for p, s in lora_specs) if lora_specs else "nenhum"
+        res_desc = f"{kwargs.get('width')}x{kwargs.get('height')}" if kwargs.get("width") and kwargs.get("height") else "auto"
+        kf_desc = (
+            "+".join(k for k, present in (("start", bool(kwargs.get("image"))), ("end", bool(kwargs.get("last_image")))) if present) or "none"
+            if workflow == "fl2va" else workflow
+        )
+        print(
+            f"[H3Engine] Estágio 3/4: Denoise ({model_name}) | modo={workflow} keyframes={kf_desc} res={res_desc} "
+            f"frames={kwargs.get('num_frames')} steps={params.get('steps') or 'padrão'} "
+            f"shift=(v:{v_shift_val}, a:{a_shift_val}) loras=[{lora_desc}]",
+            flush=True,
+        )
+        if "turbo" in model_name.lower() and any(
+            ("turbo" in Path(p).name.lower() or "lightx2v" in Path(p).name.lower()) and s != 0
+            for p, s in lora_specs
+        ):
+            print(
+                "[H3Engine] AVISO: LoRA Turbo/LightX2V empilhado sobre checkpoint Turbo pode distorcer movimento e degradar a fala.",
+                flush=True,
+            )
         progress(0.18, f"carregando {model_name} na GPU…")
         transformer_name = "transformer_ref" if workflow == "ref2va" else "transformer"
         if checkpoint:
@@ -1987,6 +2017,12 @@ class H3Engine:
             self._ensure(workflow, progress)
             self._configure_schedulers(self.pipe, p)
             kwargs["output"] = ["videos", "audio", "sampling_rate"]
+            lora_desc = ", ".join(f"{Path(lp).name}@{ls}" for lp, ls in lora_specs) if lora_specs else "nenhum"
+            print(
+                f"[H3Engine] Denoise ({self.repo}) | modo={workflow} frames={frames} "
+                f"steps={p.get('steps') or 'padrão'} loras=[{lora_desc}]",
+                flush=True,
+            )
             transformer = getattr(self.pipe, "transformer_ref" if workflow == "ref2va" else "transformer")
             with apply_loras(transformer, lora_specs):
                 progress(0.05, "gerando vídeo + áudio…")

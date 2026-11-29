@@ -2,6 +2,7 @@ export type GenerationMode = "t2va" | "fl2va" | "ref2va" | "image";
 
 export type ResolutionPresetKey =
   | "draft"
+  | "balanced"
   | "hd"
   | "vert"
   | "sq"

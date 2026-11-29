@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import {
+  AlertTriangle,
   ArrowDown,
   ArrowUp,
   Check,
@@ -15,6 +16,7 @@ import {
   Sun,
   Trash2,
   Upload,
+  Wand2,
   X,
 } from "lucide-react";
 import type {
@@ -28,8 +30,12 @@ import type {
 } from "../types";
 import { engineFetch, outputUrl } from "../utils/engineClient";
 import {
+  buildOfficialH3Prompt,
   formatDuration,
   formatTimestamp,
+  H3_CAMERA_MOVEMENTS,
+  H3_SPEECH_LANGUAGES,
+  inspectH3Prompt,
   MODE_LABELS,
   PROMPT_STARTERS,
   RESOLUTION_PRESETS,
@@ -100,6 +106,7 @@ export function StudioView({
 
   const [firstFrame, setFirstFrame] = useState<UploadedFile | null>(null);
   const [lastFrame, setLastFrame] = useState<UploadedFile | null>(null);
+  const [useEndFrame, setUseEndFrame] = useState(false);
   const [refs, setRefs] = useState<UploadedFile[]>([]);
 
   const [activeJob, setActiveJob] = useState<JobStatus | null>(null);
@@ -108,6 +115,16 @@ export function StudioView({
   const [elapsedSeconds, setElapsedSeconds] = useState(0);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [copiedPrompt, setCopiedPrompt] = useState(false);
+
+  const [showH3Builder, setShowH3Builder] = useState(false);
+  const [h3Style, setH3Style] = useState("Realistic live-action shot");
+  const [h3Camera, setH3Camera] = useState<string>(H3_CAMERA_MOVEMENTS[0]);
+  const [h3Action, setH3Action] = useState("");
+  const [h3SpeechLang, setH3SpeechLang] = useState("Portuguese");
+  const [h3VoiceDesc, setH3VoiceDesc] = useState("A young Brazilian woman with a warm, clear, expressive voice");
+  const [h3SpeechLines, setH3SpeechLines] = useState("");
+  const [h3Soundscape, setH3Soundscape] = useState("");
+  const [h3Music, setH3Music] = useState("N/A");
 
   const [dragTarget, setDragTarget] = useState<string | null>(null);
   const firstInputRef = useRef<HTMLInputElement>(null);
@@ -120,6 +137,18 @@ export function StudioView({
   const compatibleModels = catalog?.models.filter((item) => item.modes.includes(mode)) ?? [];
   const selectedModel = compatibleModels.find((item) => item.id === model)
     ?? compatibleModels.find((item) => item.id === catalog?.defaultModel) ?? compatibleModels[0];
+  const isStartFrameOnlyModel = Boolean(
+    selectedModel?.id &&
+    /(?:^|[_-])i2va?(?:[_-]|$)|start.?frame/i.test(selectedModel.id) &&
+    !/fl2v/i.test(selectedModel.id)
+  );
+  const effectiveLastFrame = !isStartFrameOnlyModel && useEndFrame ? lastFrame : null;
+  const promptIssues = inspectH3Prompt(prompt, mode, seconds, Boolean(firstFrame), Boolean(effectiveLastFrame));
+  const modelIsTurbo = Boolean(selectedModel?.id && /turbo/i.test(selectedModel.id));
+  const conflictingTurboLoras = h3Video
+    ? loras.filter((item) => item.scale !== 0 && /(?:turbo|lightx2v)/i.test(item.source))
+    : [];
+  const hasTurboConflict = modelIsTurbo && conflictingTurboLoras.length > 0;
 
   // Restore draft settings on mount
   useEffect(() => {
@@ -289,8 +318,10 @@ export function StudioView({
       setStageError("Escreva uma descrição no campo de prompt antes de gerar.");
       return;
     }
-    if (mode === "fl2va" && !firstFrame && !lastFrame) {
-      setStageError("Envie o primeiro quadro, o último quadro ou ambos para animar.");
+    if (mode === "fl2va" && !firstFrame && !effectiveLastFrame) {
+      setStageError(useEndFrame && !isStartFrameOnlyModel
+        ? "Envie o primeiro quadro, o último quadro ou ambos para animar."
+        : "Envie a imagem inicial (Start Frame) para animar.");
       return;
     }
     if (mode === "ref2va" && refs.length === 0) {
@@ -329,7 +360,7 @@ export function StudioView({
 
     if (mode === "fl2va") {
       if (firstFrame) body.image = { name: firstFrame.name, data: firstFrame.data };
-      if (lastFrame) body.last_image = { name: lastFrame.name, data: lastFrame.data };
+      if (effectiveLastFrame) body.last_image = { name: effectiveLastFrame.name, data: effectiveLastFrame.data };
     }
     if (mode === "ref2va") {
       body.refs = refs.map((r) => ({ name: r.name, type: r.type, data: r.data }));
@@ -506,17 +537,185 @@ export function StudioView({
             >
               Descrição da cena
             </label>
-            <span className="text-xs text-neutral-400 dark:text-[#6B7280] font-mono tabular-nums">
-              {prompt.length} caracteres
-            </span>
+            <div className="flex items-center gap-3">
+              {mode !== "image" && (
+                <button
+                  type="button"
+                  onClick={() => setShowH3Builder((v) => !v)}
+                  className="inline-flex items-center gap-1 text-xs font-medium text-[#5B7CFA] hover:underline cursor-pointer"
+                >
+                  <Wand2 className="w-3 h-3" />
+                  <span>{showH3Builder ? "Ocultar assistente H3" : "Assistente H3"}</span>
+                </button>
+              )}
+              <span className="text-xs text-neutral-400 dark:text-[#6B7280] font-mono tabular-nums">
+                {prompt.length} caracteres
+              </span>
+            </div>
           </div>
+
+          {showH3Builder && mode !== "image" && (
+            <div className="mb-3 rounded-lg border border-neutral-200 dark:border-[#262B37] bg-neutral-50 dark:bg-[#101218] p-3 flex flex-col gap-2.5">
+              <p className="text-[11px] leading-relaxed text-neutral-500 dark:text-[#949BA8]">
+                O MiniMax-H3 foi treinado com estrutura em inglês (<code className="text-[11px]">integrated_multimodal_description</code>) e falas dentro de <code className="text-[11px]">&lt;d&gt;[Portuguese] ...&lt;/d&gt;</code>.
+              </p>
+              <div className="grid grid-cols-2 gap-2">
+                <label className="block text-[11px] text-neutral-500 dark:text-[#949BA8]">
+                  Estilo (em inglês)
+                  <input
+                    type="text"
+                    value={h3Style}
+                    onChange={(e) => setH3Style(e.target.value)}
+                    placeholder="Realistic live-action shot"
+                    className={`${advancedInput} mt-1 text-xs py-1.5`}
+                  />
+                </label>
+                <label className="block text-[11px] text-neutral-500 dark:text-[#949BA8]">
+                  Câmera
+                  <select
+                    value={h3Camera}
+                    onChange={(e) => setH3Camera(e.target.value)}
+                    className={`${advancedInput} mt-1 text-xs py-1.5`}
+                  >
+                    {H3_CAMERA_MOVEMENTS.map((cam) => (
+                      <option key={cam} value={cam}>{cam}</option>
+                    ))}
+                  </select>
+                </label>
+              </div>
+              <label className="block text-[11px] text-neutral-500 dark:text-[#949BA8]">
+                Ação e ambiente da cena (descreva em inglês para máxima fidelidade)
+                <textarea
+                  value={h3Action}
+                  onChange={(e) => setH3Action(e.target.value)}
+                  rows={2}
+                  placeholder={mode === "fl2va"
+                    ? "Maintaining the exact lighting and faces from <Picture 1>, the woman smiles warmly and turns slightly toward the camera..."
+                    : "A woman sits by a sunlit window holding a ceramic mug..."}
+                  className={`${advancedInput} mt-1 text-xs py-1.5 resize-y`}
+                />
+              </label>
+              <div className="grid grid-cols-2 gap-2">
+                <label className="block text-[11px] text-neutral-500 dark:text-[#949BA8]">
+                  Idioma da fala
+                  <select
+                    value={h3SpeechLang}
+                    onChange={(e) => setH3SpeechLang(e.target.value)}
+                    className={`${advancedInput} mt-1 text-xs py-1.5`}
+                  >
+                    {H3_SPEECH_LANGUAGES.map((lang) => (
+                      <option key={lang.value || "none"} value={lang.value}>{lang.label}</option>
+                    ))}
+                  </select>
+                </label>
+                {h3SpeechLang && (
+                  <label className="block text-[11px] text-neutral-500 dark:text-[#949BA8]">
+                    Descrição da voz (em inglês)
+                    <input
+                      type="text"
+                      value={h3VoiceDesc}
+                      onChange={(e) => setH3VoiceDesc(e.target.value)}
+                      placeholder="A young Brazilian woman with a warm voice"
+                      className={`${advancedInput} mt-1 text-xs py-1.5`}
+                    />
+                  </label>
+                )}
+              </div>
+              {h3SpeechLang && (
+                <label className="block text-[11px] text-neutral-500 dark:text-[#949BA8]">
+                  Fala exata (~10 palavras por linha no idioma selecionado)
+                  <textarea
+                    value={h3SpeechLines}
+                    onChange={(e) => setH3SpeechLines(e.target.value)}
+                    rows={2}
+                    placeholder="Eu te amo muito, meu amor, que dia lindo com você."
+                    className={`${advancedInput} mt-1 text-xs py-1.5 resize-y`}
+                  />
+                </label>
+              )}
+              <div className="grid grid-cols-2 gap-2">
+                <label className="block text-[11px] text-neutral-500 dark:text-[#949BA8]">
+                  Som ambiente (em inglês)
+                  <input
+                    type="text"
+                    value={h3Soundscape}
+                    onChange={(e) => setH3Soundscape(e.target.value)}
+                    placeholder="Soft room tone, faint breeze"
+                    className={`${advancedInput} mt-1 text-xs py-1.5`}
+                  />
+                </label>
+                <label className="block text-[11px] text-neutral-500 dark:text-[#949BA8]">
+                  Música de fundo (ou N/A)
+                  <input
+                    type="text"
+                    value={h3Music}
+                    onChange={(e) => setH3Music(e.target.value)}
+                    placeholder="N/A"
+                    className={`${advancedInput} mt-1 text-xs py-1.5`}
+                  />
+                </label>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  const built = buildOfficialH3Prompt({
+                    mode,
+                    seconds,
+                    hasFirstFrame: Boolean(firstFrame),
+                    hasLastFrame: Boolean(effectiveLastFrame),
+                    visualStyle: h3Style,
+                    cameraMovement: h3Camera,
+                    sceneAction: h3Action,
+                    speechLanguage: h3SpeechLang,
+                    voiceDescription: h3VoiceDesc,
+                    speechLines: h3SpeechLines,
+                    soundscape: h3Soundscape,
+                    music: h3Music,
+                  });
+                  setPrompt(built);
+                }}
+                className="self-start px-3 py-1.5 rounded-md bg-[#5B7CFA] hover:bg-[#4A6BE8] text-white text-xs font-medium transition-colors cursor-pointer"
+              >
+                Aplicar formato H3 no prompt
+              </button>
+            </div>
+          )}
+
           <textarea
             id="h3-prompt"
             value={prompt}
             onChange={(e) => setPrompt(e.target.value)}
-            placeholder="Descreva a cena, o movimento de câmera, a iluminação e o som ambiente…"
+            placeholder={mode === "image"
+              ? "Descreva a imagem, enquadramento, iluminação e lente…"
+              : "Use o Assistente H3 acima ou escreva no schema oficial (integrated_multimodal_description / overall_soundscape / non_diegetic_music)…"}
             className="w-full min-h-[144px] resize-y rounded-lg bg-neutral-50 dark:bg-[#101218] border border-neutral-200 dark:border-[#262B37] px-3.5 py-2.5 text-sm text-neutral-900 dark:text-[#E8EBEF] placeholder:text-neutral-400 dark:placeholder:text-[#646C7B] focus:outline-2 focus:outline-[#5B7CFA] focus:border-transparent"
           />
+
+          {promptIssues.length > 0 && (
+            <div className="mt-2 flex flex-col gap-1.5">
+              {promptIssues.map((issue) => (
+                <div
+                  key={issue.id}
+                  className="rounded-lg border border-amber-300/80 dark:border-amber-700/60 bg-amber-50/80 dark:bg-amber-950/25 px-3 py-2 text-xs text-amber-900 dark:text-amber-200 flex items-start justify-between gap-2"
+                >
+                  <div className="flex items-start gap-2 min-w-0">
+                    <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5 text-amber-600 dark:text-amber-400" />
+                    <span className="leading-relaxed">{issue.message}</span>
+                  </div>
+                  {issue.applyFix && issue.fixLabel && (
+                    <button
+                      type="button"
+                      onClick={() => setPrompt((curr) => issue.applyFix!(curr))}
+                      className="shrink-0 font-semibold text-amber-800 dark:text-amber-300 hover:underline cursor-pointer"
+                    >
+                      {issue.fixLabel}
+                    </button>
+                  )}
+                </div>
+              ))}
+            </div>
+          )}
+
           <div className="mt-2 flex flex-wrap gap-x-3 gap-y-1">
             {PROMPT_STARTERS.map((starter) => (
               <button
@@ -534,140 +733,164 @@ export function StudioView({
           </div>
         </div>
 
-        {/* First / Last frame inputs for fl2va */}
+        {/* First / optional Last frame inputs for fl2va */}
         {mode === "fl2va" && (
-          <div className="grid grid-cols-2 gap-3 pt-1">
-            <div>
-              <span className="block text-xs font-medium text-neutral-500 dark:text-[#949BA8] mb-1.5">
-                Primeiro quadro
-              </span>
-              <input
-                ref={firstInputRef}
-                type="file"
-                accept="image/*"
-                className="hidden"
-                onChange={(e) => {
-                  void handleFrameDrop("first", e.target.files);
-                  e.target.value = "";
-                }}
-              />
-              <div
-                role="button"
-                tabIndex={0}
-                onClick={() => firstInputRef.current?.click()}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter" || e.key === " ") firstInputRef.current?.click();
-                }}
-                onDragOver={(e) => {
-                  e.preventDefault();
-                  setDragTarget("first");
-                }}
-                onDragLeave={() => setDragTarget(null)}
-                onDrop={(e) => {
-                  e.preventDefault();
-                  setDragTarget(null);
-                  void handleFrameDrop("first", e.dataTransfer.files);
-                }}
-                className={`relative h-28 rounded-lg border border-dashed flex flex-col items-center justify-center p-2 text-center cursor-pointer transition-colors ${
-                  dragTarget === "first"
-                    ? "border-[#5B7CFA] bg-[#5B7CFA]/10"
-                    : "border-neutral-300 dark:border-[#2D3342] bg-neutral-50 dark:bg-[#101218] hover:border-[#5B7CFA]/70"
-                }`}
-              >
-                {firstFrame ? (
-                  <>
-                    <img
-                      src={firstFrame.url}
-                      alt={firstFrame.name}
-                      referrerPolicy="no-referrer"
-                      className="max-h-full max-w-full rounded object-contain"
-                    />
-                    <button
-                      type="button"
-                      aria-label="Remover primeiro quadro"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        setFirstFrame(null);
-                      }}
-                      className="absolute top-1.5 right-1.5 w-6 h-6 rounded-full bg-neutral-900/80 text-white flex items-center justify-center hover:bg-neutral-900 cursor-pointer"
-                    >
-                      <X className="w-3.5 h-3.5" />
-                    </button>
-                  </>
-                ) : (
-                  <div className="flex flex-col items-center gap-1.5 text-xs text-neutral-500 dark:text-[#8E96A4]">
-                    <Upload className="w-4 h-4" />
-                    <span>Enviar imagem</span>
-                  </div>
-                )}
+          <div className="flex flex-col gap-2.5 pt-1">
+            <div className={!isStartFrameOnlyModel && useEndFrame ? "grid grid-cols-2 gap-3" : ""}>
+              <div>
+                <span className="block text-xs font-medium text-neutral-500 dark:text-[#949BA8] mb-1.5">
+                  Quadro inicial (Start Frame)
+                </span>
+                <input
+                  ref={firstInputRef}
+                  type="file"
+                  accept="image/*"
+                  className="hidden"
+                  onChange={(e) => {
+                    void handleFrameDrop("first", e.target.files);
+                    e.target.value = "";
+                  }}
+                />
+                <div
+                  role="button"
+                  tabIndex={0}
+                  onClick={() => firstInputRef.current?.click()}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" || e.key === " ") firstInputRef.current?.click();
+                  }}
+                  onDragOver={(e) => {
+                    e.preventDefault();
+                    setDragTarget("first");
+                  }}
+                  onDragLeave={() => setDragTarget(null)}
+                  onDrop={(e) => {
+                    e.preventDefault();
+                    setDragTarget(null);
+                    void handleFrameDrop("first", e.dataTransfer.files);
+                  }}
+                  className={`relative h-28 rounded-lg border border-dashed flex flex-col items-center justify-center p-2 text-center cursor-pointer transition-colors ${
+                    dragTarget === "first"
+                      ? "border-[#5B7CFA] bg-[#5B7CFA]/10"
+                      : "border-neutral-300 dark:border-[#2D3342] bg-neutral-50 dark:bg-[#101218] hover:border-[#5B7CFA]/70"
+                  }`}
+                >
+                  {firstFrame ? (
+                    <>
+                      <img
+                        src={firstFrame.url}
+                        alt={firstFrame.name}
+                        referrerPolicy="no-referrer"
+                        className="max-h-full max-w-full rounded object-contain"
+                      />
+                      <button
+                        type="button"
+                        aria-label="Remover quadro inicial"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setFirstFrame(null);
+                        }}
+                        className="absolute top-1.5 right-1.5 w-6 h-6 rounded-full bg-neutral-900/80 text-white flex items-center justify-center hover:bg-neutral-900 cursor-pointer"
+                      >
+                        <X className="w-3.5 h-3.5" />
+                      </button>
+                    </>
+                  ) : (
+                    <div className="flex flex-col items-center gap-1.5 text-xs text-neutral-500 dark:text-[#8E96A4]">
+                      <Upload className="w-4 h-4" />
+                      <span>Enviar imagem inicial</span>
+                    </div>
+                  )}
+                </div>
               </div>
+
+              {!isStartFrameOnlyModel && useEndFrame && (
+                <div>
+                  <span className="block text-xs font-medium text-neutral-500 dark:text-[#949BA8] mb-1.5">
+                    Quadro final (End Frame)
+                  </span>
+                  <input
+                    ref={lastInputRef}
+                    type="file"
+                    accept="image/*"
+                    className="hidden"
+                    onChange={(e) => {
+                      void handleFrameDrop("last", e.target.files);
+                      e.target.value = "";
+                    }}
+                  />
+                  <div
+                    role="button"
+                    tabIndex={0}
+                    onClick={() => lastInputRef.current?.click()}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter" || e.key === " ") lastInputRef.current?.click();
+                    }}
+                    onDragOver={(e) => {
+                      e.preventDefault();
+                      setDragTarget("last");
+                    }}
+                    onDragLeave={() => setDragTarget(null)}
+                    onDrop={(e) => {
+                      e.preventDefault();
+                      setDragTarget(null);
+                      void handleFrameDrop("last", e.dataTransfer.files);
+                    }}
+                    className={`relative h-28 rounded-lg border border-dashed flex flex-col items-center justify-center p-2 text-center cursor-pointer transition-colors ${
+                      dragTarget === "last"
+                        ? "border-[#5B7CFA] bg-[#5B7CFA]/10"
+                        : "border-neutral-300 dark:border-[#2D3342] bg-neutral-50 dark:bg-[#101218] hover:border-[#5B7CFA]/70"
+                    }`}
+                  >
+                    {lastFrame ? (
+                      <>
+                        <img
+                          src={lastFrame.url}
+                          alt={lastFrame.name}
+                          referrerPolicy="no-referrer"
+                          className="max-h-full max-w-full rounded object-contain"
+                        />
+                        <button
+                          type="button"
+                          aria-label="Remover quadro final"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setLastFrame(null);
+                          }}
+                          className="absolute top-1.5 right-1.5 w-6 h-6 rounded-full bg-neutral-900/80 text-white flex items-center justify-center hover:bg-neutral-900 cursor-pointer"
+                        >
+                          <X className="w-3.5 h-3.5" />
+                        </button>
+                      </>
+                    ) : (
+                      <div className="flex flex-col items-center gap-1.5 text-xs text-neutral-500 dark:text-[#8E96A4]">
+                        <Upload className="w-4 h-4" />
+                        <span>Enviar imagem final</span>
+                      </div>
+                    )}
+                  </div>
+                </div>
+              )}
             </div>
 
-            <div>
-              <span className="block text-xs font-medium text-neutral-500 dark:text-[#949BA8] mb-1.5">
-                Último quadro (opcional)
-              </span>
-              <input
-                ref={lastInputRef}
-                type="file"
-                accept="image/*"
-                className="hidden"
-                onChange={(e) => {
-                  void handleFrameDrop("last", e.target.files);
-                  e.target.value = "";
-                }}
-              />
-              <div
-                role="button"
-                tabIndex={0}
-                onClick={() => lastInputRef.current?.click()}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter" || e.key === " ") lastInputRef.current?.click();
-                }}
-                onDragOver={(e) => {
-                  e.preventDefault();
-                  setDragTarget("last");
-                }}
-                onDragLeave={() => setDragTarget(null)}
-                onDrop={(e) => {
-                  e.preventDefault();
-                  setDragTarget(null);
-                  void handleFrameDrop("last", e.dataTransfer.files);
-                }}
-                className={`relative h-28 rounded-lg border border-dashed flex flex-col items-center justify-center p-2 text-center cursor-pointer transition-colors ${
-                  dragTarget === "last"
-                    ? "border-[#5B7CFA] bg-[#5B7CFA]/10"
-                    : "border-neutral-300 dark:border-[#2D3342] bg-neutral-50 dark:bg-[#101218] hover:border-[#5B7CFA]/70"
-                }`}
-              >
-                {lastFrame ? (
-                  <>
-                    <img
-                      src={lastFrame.url}
-                      alt={lastFrame.name}
-                      referrerPolicy="no-referrer"
-                      className="max-h-full max-w-full rounded object-contain"
-                    />
-                    <button
-                      type="button"
-                      aria-label="Remover último quadro"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        setLastFrame(null);
-                      }}
-                      className="absolute top-1.5 right-1.5 w-6 h-6 rounded-full bg-neutral-900/80 text-white flex items-center justify-center hover:bg-neutral-900 cursor-pointer"
-                    >
-                      <X className="w-3.5 h-3.5" />
-                    </button>
-                  </>
-                ) : (
-                  <div className="flex flex-col items-center gap-1.5 text-xs text-neutral-500 dark:text-[#8E96A4]">
-                    <Upload className="w-4 h-4" />
-                    <span>Enviar imagem</span>
-                  </div>
-                )}
-              </div>
-            </div>
+            {isStartFrameOnlyModel ? (
+              <p className="text-[11px] text-neutral-500 dark:text-[#8E96A4]">
+                Modo apenas Start Frame ativo para este checkpoint (sem quadro final).
+              </p>
+            ) : (
+              <label className="inline-flex items-center gap-2 text-xs text-neutral-500 dark:text-[#949BA8] cursor-pointer self-start">
+                <input
+                  type="checkbox"
+                  checked={useEndFrame}
+                  onChange={(e) => {
+                    const checked = e.target.checked;
+                    setUseEndFrame(checked);
+                    if (!checked) setLastFrame(null);
+                  }}
+                  className="rounded border-neutral-300 dark:border-[#343B4C] accent-[#5B7CFA] cursor-pointer"
+                />
+                <span>Adicionar quadro final (End Frame · opcional)</span>
+              </label>
+            )}
           </div>
         )}
 
@@ -833,6 +1056,12 @@ export function StudioView({
               </option>
             ))}
           </select>
+
+          {resPreset === "draft" && mode !== "image" && (
+            <p className="mt-1.5 text-[11px] leading-relaxed text-neutral-500 dark:text-[#8E96A4]">
+              Rascunho 480×288 é mais rápido na T4, mas reduz detalhes e clareza da fala; para melhor fidelidade, use 768×448 ou superior.
+            </p>
+          )}
 
           {resPreset === "custom" && (
             <div className="grid grid-cols-2 gap-2.5 mt-2.5">
@@ -1003,6 +1232,24 @@ export function StudioView({
             </div>
           )}
         </div>
+
+        {hasTurboConflict && (
+          <div className="rounded-lg border border-amber-300 dark:border-amber-700/70 bg-amber-50 dark:bg-amber-950/30 p-3 text-xs text-amber-900 dark:text-amber-200 flex flex-col gap-2">
+            <div className="flex items-start gap-2">
+              <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-amber-600 dark:text-amber-400" />
+              <p className="leading-relaxed">
+                <strong>Conflito Turbo detectado:</strong> o checkpoint <code>{selectedModel?.id}</code> já possui destilação Turbo embutida. Empilhar LoRA Turbo/LightX2V junto distorce o vídeo e deixa a fala incompreensível.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => setLoras((items) => items.filter((item) => !/(?:turbo|lightx2v)/i.test(item.source)))}
+              className="self-start px-2.5 py-1 rounded-md bg-amber-600 hover:bg-amber-700 text-white font-medium cursor-pointer"
+            >
+              Remover LoRA Turbo conflitante
+            </button>
+          </div>
+        )}
 
         <button
           type="button"
