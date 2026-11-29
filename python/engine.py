@@ -327,6 +327,31 @@ def _to_device(obj, device):
     return obj
 
 
+def _first_cuda_device(obj):
+    import torch
+
+    if isinstance(obj, torch.Tensor):
+        return obj.device if obj.device.type == "cuda" else None
+    if isinstance(obj, (tuple, list)):
+        for x in obj:
+            dev = _first_cuda_device(x)
+            if dev is not None:
+                return dev
+    elif isinstance(obj, dict):
+        for v in obj.values():
+            dev = _first_cuda_device(v)
+            if dev is not None:
+                return dev
+    return None
+
+
+def _move_pipeline_state(state, device):
+    if hasattr(state, "values") and isinstance(state.values, dict):
+        state.values.update(_to_device(state.values, device))
+    if hasattr(state, "intermediates") and isinstance(state.intermediates, dict):
+        state.intermediates.update(_to_device(state.intermediates, device))
+
+
 def _install_multi_gpu_hooks(transformer, cpu_stream_device):
     """Move ativações entre GPUs (ex.: cuda:0 -> cuda:1) e faz offload de blocos em CPU sob demanda."""
     import torch
@@ -1160,11 +1185,50 @@ def align_timestep_indices(block):
     if hasattr(block, "build_row_timesteps"):
         build = block.build_row_timesteps
 
-        def build_on_cpu(video_indices, audio_indices, *args, **kwargs):
-            return build(video_indices.cpu(), audio_indices.cpu(), *args, **kwargs)
+        def build_on_cpu(*args, **kwargs):
+            import torch
+
+            cpu = torch.device("cpu")
+            return build(*_to_device(args, cpu), **_to_device(kwargs, cpu))
 
         block.build_row_timesteps = build_on_cpu
-    for child in block.sub_blocks.values():
+
+    if hasattr(block, "build_packed_sequence"):
+        build_packed = block.build_packed_sequence
+
+        def build_packed_aligned(*args, **kwargs):
+            import torch
+
+            target_dev = _first_cuda_device((args, kwargs))
+            if target_dev is None:
+                kw_dev = kwargs.get("device")
+                if kw_dev is not None:
+                    d = torch.device(kw_dev)
+                    if d.type == "cuda":
+                        target_dev = d
+            if target_dev is None:
+                target_dev = torch.device("cpu")
+
+            try:
+                return build_packed(
+                    *_to_device(args, target_dev),
+                    **_to_device(kwargs, target_dev),
+                )
+            except RuntimeError as exc:
+                msg = str(exc)
+                if "same device" not in msg and "Expected all tensors" not in msg:
+                    raise
+                cpu = torch.device("cpu")
+                cpu_args = _to_device(args, cpu)
+                cpu_kwargs = _to_device(kwargs, cpu)
+                if "device" in cpu_kwargs and cpu_kwargs["device"] is not None:
+                    cpu_kwargs["device"] = cpu
+                out = build_packed(*cpu_args, **cpu_kwargs)
+                return _to_device(out, target_dev)
+
+        block.build_packed_sequence = build_packed_aligned
+
+    for child in getattr(block, "sub_blocks", {}).values():
         align_timestep_indices(child)
 
 
@@ -1445,7 +1509,7 @@ class H3Engine:
 
         progress(0.08, "codificando prompt…")
         pipe, state = self._run_stage_blocks(pipe, state, stages["text"])
-        state.values.update(_to_device(state.values, torch.device("cpu")))
+        _move_pipeline_state(state, torch.device("cpu"))
 
         pipe.update_components(text_encoder=None)
         self._free_gpu()
@@ -1463,7 +1527,7 @@ class H3Engine:
             if hasattr(pipe, "audio_vae") and pipe.audio_vae is not None and torch.cuda.is_available():
                 pipe.audio_vae.to(exec_dev)
             pipe, state = self._run_stage_blocks(pipe, state, stages["encode"])
-            state.values.update(_to_device(state.values, torch.device("cpu")))
+            _move_pipeline_state(state, torch.device("cpu"))
             pipe.update_components(vae=None, audio_vae=None)
             self._free_gpu()
 
@@ -1487,11 +1551,11 @@ class H3Engine:
             tr.enable_group_offload(onload_device=exec_dev, offload_device=torch.device("cpu"),
                                     offload_type="block_level", num_blocks_per_group=1)
 
-        state.values.update(_to_device(state.values, exec_dev))
+        _move_pipeline_state(state, exec_dev)
         with apply_loras(tr, lora_specs):
             progress(0.25, "gerando vídeo + áudio…")
             pipe, state = self._run_stage_blocks(pipe, state, stages["denoise"])
-        state.values.update(_to_device(state.values, torch.device("cpu")))
+        _move_pipeline_state(state, torch.device("cpu"))
 
         pipe.update_components(**{transformer_name: None})
         del tr
@@ -1614,6 +1678,8 @@ class H3Engine:
             if not self.transformer_file:
                 pipe.to("cuda")
 
+        if workflow != "image" and hasattr(pipe, "blocks"):
+            align_timestep_indices(pipe.blocks)
         self.pipe, self.loaded = pipe, workflow
 
     def run(self, job, out_dir: Path, progress):
