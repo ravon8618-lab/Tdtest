@@ -1181,55 +1181,108 @@ def h3_stages(blocks):
     return stages
 
 
-def align_timestep_indices(block):
-    if hasattr(block, "build_row_timesteps"):
-        build = block.build_row_timesteps
+def _make_cpu_timestep_wrapper(orig_fn):
+    def build_on_cpu(*args, **kwargs):
+        import torch
 
-        def build_on_cpu(*args, **kwargs):
-            import torch
+        cpu = torch.device("cpu")
+        return orig_fn(*_to_device(args, cpu), **_to_device(kwargs, cpu))
 
+    build_on_cpu._h3_aligned = True
+    return build_on_cpu
+
+
+def _make_packed_sequence_wrapper(orig_fn):
+    def build_packed_aligned(*args, **kwargs):
+        import torch
+
+        target_dev = _first_cuda_device((args, kwargs))
+        if target_dev is None:
+            kw_dev = kwargs.get("device")
+            if kw_dev is not None:
+                d = torch.device(kw_dev)
+                if d.type == "cuda":
+                    target_dev = d
+        if target_dev is None:
+            target_dev = torch.device("cpu")
+
+        try:
+            return orig_fn(
+                *_to_device(args, target_dev),
+                **_to_device(kwargs, target_dev),
+            )
+        except RuntimeError as exc:
+            msg = str(exc)
+            if not any(k in msg for k in ("same device", "Expected all tensors", "different devices", "indexed tensor")):
+                raise
             cpu = torch.device("cpu")
-            return build(*_to_device(args, cpu), **_to_device(kwargs, cpu))
+            cpu_args = _to_device(args, cpu)
+            cpu_kwargs = _to_device(kwargs, cpu)
+            if "device" in cpu_kwargs and cpu_kwargs["device"] is not None:
+                cpu_kwargs["device"] = cpu
+            out = orig_fn(*cpu_args, **cpu_kwargs)
+            return _to_device(out, target_dev)
 
-        block.build_row_timesteps = build_on_cpu
+    build_packed_aligned._h3_aligned = True
+    return build_packed_aligned
 
+
+def _wrap_block_method(target, attr_name: str, make_wrapper):
+    import inspect
+
+    cls = target if isinstance(target, type) else type(target)
+    static_attr = inspect.getattr_static(cls, attr_name, None)
+    if static_attr is not None:
+        if isinstance(static_attr, staticmethod):
+            raw_fn = static_attr.__func__
+            if callable(raw_fn) and not getattr(raw_fn, "_h3_aligned", False):
+                setattr(cls, attr_name, staticmethod(make_wrapper(raw_fn)))
+        elif isinstance(static_attr, classmethod):
+            raw_fn = static_attr.__func__
+            if callable(raw_fn) and not getattr(raw_fn, "_h3_aligned", False):
+                setattr(cls, attr_name, classmethod(make_wrapper(raw_fn)))
+        elif callable(static_attr) and not getattr(static_attr, "_h3_aligned", False):
+            setattr(cls, attr_name, make_wrapper(static_attr))
+
+    if not isinstance(target, type):
+        inst_dict = getattr(target, "__dict__", None)
+        if isinstance(inst_dict, dict) and attr_name in inst_dict:
+            inst_fn = inst_dict[attr_name]
+            if callable(inst_fn) and not getattr(inst_fn, "_h3_aligned", False):
+                setattr(target, attr_name, make_wrapper(inst_fn))
+
+
+def align_timestep_indices(block, _visited=None):
+    if _visited is None:
+        _visited = set()
+        try:
+            import importlib
+
+            bd_mod = importlib.import_module("diffusers.modular_pipelines.minimax_h3.before_denoise")
+            for obj in vars(bd_mod).values():
+                if isinstance(obj, type):
+                    _wrap_block_method(obj, "build_row_timesteps", _make_cpu_timestep_wrapper)
+                    _wrap_block_method(obj, "build_packed_sequence", _make_packed_sequence_wrapper)
+        except Exception:
+            pass
+
+    if block is None or id(block) in _visited:
+        return
+    _visited.add(id(block))
+
+    if hasattr(block, "build_row_timesteps"):
+        _wrap_block_method(block, "build_row_timesteps", _make_cpu_timestep_wrapper)
     if hasattr(block, "build_packed_sequence"):
-        build_packed = block.build_packed_sequence
+        _wrap_block_method(block, "build_packed_sequence", _make_packed_sequence_wrapper)
 
-        def build_packed_aligned(*args, **kwargs):
-            import torch
-
-            target_dev = _first_cuda_device((args, kwargs))
-            if target_dev is None:
-                kw_dev = kwargs.get("device")
-                if kw_dev is not None:
-                    d = torch.device(kw_dev)
-                    if d.type == "cuda":
-                        target_dev = d
-            if target_dev is None:
-                target_dev = torch.device("cpu")
-
-            try:
-                return build_packed(
-                    *_to_device(args, target_dev),
-                    **_to_device(kwargs, target_dev),
-                )
-            except RuntimeError as exc:
-                msg = str(exc)
-                if "same device" not in msg and "Expected all tensors" not in msg:
-                    raise
-                cpu = torch.device("cpu")
-                cpu_args = _to_device(args, cpu)
-                cpu_kwargs = _to_device(kwargs, cpu)
-                if "device" in cpu_kwargs and cpu_kwargs["device"] is not None:
-                    cpu_kwargs["device"] = cpu
-                out = build_packed(*cpu_args, **cpu_kwargs)
-                return _to_device(out, target_dev)
-
-        block.build_packed_sequence = build_packed_aligned
-
-    for child in getattr(block, "sub_blocks", {}).values():
-        align_timestep_indices(child)
+    for attr in ("sub_blocks", "_sub_blocks", "blocks"):
+        col = getattr(block, attr, None)
+        if isinstance(col, dict):
+            for child in col.values():
+                align_timestep_indices(child, _visited)
+        elif isinstance(col, (list, tuple)):
+            for child in col:
+                align_timestep_indices(child, _visited)
 
 
 def _safetensors_catalog(directory):
@@ -1484,6 +1537,11 @@ class H3Engine:
 
         pipe = ModularPipeline.from_pretrained(self.base_repo, workflow=workflow)
         stages = h3_stages(pipe.blocks)
+        for stage_blocks in stages.values():
+            for b in stage_blocks:
+                align_timestep_indices(b)
+        if hasattr(pipe, "_blocks"):
+            align_timestep_indices(pipe._blocks)
         align_timestep_indices(pipe.blocks)
         light_names = [n for n in ("tokenizer", "processor", "scheduler", "audio_scheduler", "image_processor", "video_processor") if n in getattr(pipe, "component_names", [])]
         if light_names:
