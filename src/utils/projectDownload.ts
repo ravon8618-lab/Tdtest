@@ -44,9 +44,9 @@ const KIT_SPEC: Array<{
   {
     filename: "engine.py",
     key: "/python/engine.py",
-    title: "Motor MiniMax-H3 (Diffusers)",
+    title: "Motor MiniMax-H3 (Wan2GP Tensor-Parallel)",
     summary:
-      "Motor com suporte a t2va, fl2va, ref2va e gancho configurável para MiniMax-H3-Image, com offload por blocos para GPUs menores.",
+      "Motor com suporte a t2va, fl2va e ref2va em INT8 ConvRot + Qwen3-VL GGUF com Tensor Parallel em 2x T4, VAE paralelo e fallback Diffusers.",
   },
   {
     filename: "requirements.txt",

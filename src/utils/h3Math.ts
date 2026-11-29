@@ -3,9 +3,9 @@ import type { GenerationMode, ResolutionPresetKey } from "../types";
 export const H3_FPS = 24;
 
 export function snapFrames(seconds: number): number {
-  const target = Math.max(5 * H3_FPS, Math.min(15 * H3_FPS, Math.round(seconds * H3_FPS)));
+  const target = Math.max(3 * H3_FPS, Math.min(15 * H3_FPS, Math.round(seconds * H3_FPS)));
   const n = Math.min(Math.floor((15 * H3_FPS - 5) / 17), Math.ceil((target - 5) / 17));
-  return 17 * n + 5;
+  return Math.max(73, 17 * n + 5);
 }
 
 export function snap32(value: number): number {
@@ -42,8 +42,9 @@ export interface ResolutionPreset {
 
 export const RESOLUTION_PRESETS: ResolutionPreset[] = [
   { key: "draft", label: "Rascunho 16:9 · 480×288", width: 480, height: 288, ratioLabel: "16:9" },
-  { key: "balanced", label: "Equilibrada 16:9 · 768×448", width: 768, height: 448, ratioLabel: "16:9" },
-  { key: "hd", label: "Cinema 16:9 · 1280×704", width: 1280, height: 704, ratioLabel: "16:9" },
+  { key: "p360", label: "Rápida 360p · 640×352", width: 640, height: 352, ratioLabel: "16:9" },
+  { key: "balanced", label: "Equilibrada 480p · 832×480", width: 832, height: 480, ratioLabel: "16:9" },
+  { key: "hd", label: "Cinema 720p · 1280×704", width: 1280, height: 704, ratioLabel: "16:9" },
   { key: "vert", label: "Vertical 9:16 · 704×1280", width: 704, height: 1280, ratioLabel: "9:16" },
   { key: "sq", label: "Quadrado 1:1 · 768×768", width: 768, height: 768, ratioLabel: "1:1" },
   { key: "auto", label: "Automática (do quadro inicial)", width: null, height: null, ratioLabel: "Auto" },

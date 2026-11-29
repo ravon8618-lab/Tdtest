@@ -1,9 +1,9 @@
 """Motores de geração do H3 Studio.
 
-DemoEngine  -> gera arquivos de teste (ffmpeg/PIL) sem GPU.
-H3Engine    -> executa MiniMax-H3 / 10Eros-Max via diffusers (ModularPipeline),
-               com suporte a checkpoints single-file hybrid-int8 (ConvRot + AdaLN curves),
-               text_encoder 4-bit (bitsandbytes) e execução por estágios (Low-RAM / T4 x2).
+DemoEngine       -> gera arquivos de teste (ffmpeg/PIL) sem GPU.
+Wan2GPH3Engine   -> executa MiniMax-H3 via DeepBeepMeep/Wan2GP (INT8 ConvRot + Qwen3-VL GGUF
+                    com Tensor Parallel 2x T4, mmgp offload profile 4 e decode paralelo em 2 GPUs).
+H3Engine         -> fallback legado via diffusers (ModularPipeline).
 """
 import gc
 import json
@@ -24,9 +24,9 @@ _HADAMARD_CACHE: dict[tuple[int, str, str], object] = {}
 
 
 def snap_frames(seconds: float) -> int:
-    """O H3 aceita num_frames = 17*n + 5 (124 frames ~ 5s a 24 fps)."""
-    target = max(5 * FPS, min(15 * FPS, round(seconds * FPS)))
-    n = min((15 * FPS - 5) // 17, math.ceil((target - 5) / 17))
+    """O H3 aceita num_frames = 17*n + 5 (73 frames ~ 3s, 124 frames ~ 5s a 24 fps)."""
+    target = max(3 * FPS, min(15 * FPS, round(seconds * FPS)))
+    n = max(4, min((15 * FPS - 5) // 17, math.ceil((target - 5) / 17)))
     return 17 * n + 5
 
 
@@ -2060,10 +2060,1657 @@ class H3Engine:
         return {"file": name, "kind": "video"}
 
 
+_W2G_LORA_CATALOG = {
+    "Realism People (fal)": {
+        "repo": "fal/MiniMax-H3-Realism-People-LoRA",
+        "file": "h3-realism-people-t2v-i2v-r2v.safetensors",
+        "scale": 1.0,
+        "trigger": "r34l1sm",
+    },
+    "Camera Motion": {
+        "repo": "Jojocodex/minimax-h3-Camera-Motion-lora",
+        "file": "camera_motion_h3_lora_v1_3000_pruned.safetensors",
+        "scale": 0.9,
+        "trigger": "camera motion",
+    },
+    "360° Orbit (FLF2V)": {
+        "repo": "pablodawson/MiniMax-H3-360-Orbit-LoRA",
+        "file": "minimax_h3_flf2v_lora_v1.safetensors",
+        "scale": 1.0,
+        "trigger": "One frozen instant. Only the camera moves. In a continuous 360 orbit.",
+    },
+    "Weapon Combat (BUNNY)": {
+        "repo": "JOKER141/MiniMax-H3-Weapon-Combat-LoRA",
+        "file": "Bunny_weapon_combatV1.safetensors",
+        "scale": 1.0,
+        "trigger": "BUNNY",
+    },
+    "Spatial & Physics": {
+        "repo": "Jojocodex/minimax-h3-spatial-physics-lora",
+        "file": "wushu_spatial_physics_clean_3000_pruned.safetensors",
+        "scale": 0.4,
+        "trigger": "",
+    },
+    "Natural Face & Speech": {
+        "repo": "vpakarinen/natural-face-speech-h3-lora",
+        "file": "natural_face_speech_h3_lora_v2_500.safetensors",
+        "scale": 0.7,
+        "trigger": "",
+    },
+    "Studio 1939 Animation": {
+        "repo": "lovis93/studio-1939-old-animation-lora-minimax-h3",
+        "file": "studio1939-light.safetensors",
+        "scale": 1.0,
+        "trigger": "gulliv3r,",
+    },
+    "Anime Motion": {
+        "repo": "prithivMLmods/MiniMax-H3-I2V-Anime-Motion-LoRA",
+        "file": "MiniMax-H3-I2V-Anime-Motion-LoRA-1400.safetensors",
+        "scale": 1.0,
+        "trigger": "Anime-Motion",
+    },
+    "VHS Tape (1980s)": {
+        "repo": "KennethFal/vh5tape-vhs-lora-minimax-h3",
+        "file": "vh5tape.safetensors",
+        "scale": 1.0,
+        "trigger": "vh5tape, worn VHS tape recording with visible tape damage.",
+    },
+}
+
+_STRUCTURED_H3_RE = re.compile(r"(integrated_multimodal_description:|detailed_description:|subject_definitions:)")
+
+
+def _discover_wan2gp_dir() -> str:
+    candidates = [
+        os.environ.get("H3_WAN2GP_DIR", "").strip(),
+        "/tmp/.sys_core/.runtime_lib/Wan2GP",
+        "/content/.sys_core/.runtime_lib/Wan2GP",
+        str(Path(__file__).resolve().parent.parent / "Wan2GP"),
+    ]
+    for cand in candidates:
+        if cand and Path(cand).is_dir() and (Path(cand) / "models" / "minimax_h3").is_dir():
+            return str(Path(cand).resolve())
+    return ""
+
+
+def _load_h3_settings_file():
+    candidates = [
+        os.environ.get("H3_SETTINGS_FILE", "").strip(),
+        "/tmp/.sys_core/.runtime_lib/h3_settings.json",
+        "/content/.sys_core/.runtime_lib/h3_settings.json",
+    ]
+    for cand in candidates:
+        if cand and Path(cand).is_file():
+            try:
+                data = json.loads(Path(cand).read_text(encoding="utf-8"))
+                if isinstance(data, dict):
+                    for k, v in data.items():
+                        if isinstance(v, str) and v and k not in os.environ:
+                            os.environ[k] = v
+                    break
+            except Exception:
+                pass
+
+
+def _is_non_dit_safetensor(path: Path) -> bool:
+    name = path.name.lower()
+    return (
+        "video_vae" in name
+        or "audio_vae" in name
+        or "qwen3vl" in name
+        or "text_encoder" in name
+        or name.endswith(("_vae_fp16.safetensors", "_vae_fp32.safetensors", "_vae_int8.safetensors"))
+    )
+
+
+def _scan_safetensors_recursive(directory: Path | None, *, exclude_non_dit: bool = False) -> dict[str, Path]:
+    if not directory or not directory.is_dir():
+        return {}
+    root = directory.resolve()
+    items: dict[str, Path] = {}
+    for file in sorted(root.rglob("*.safetensors")):
+        if not file.is_file():
+            continue
+        if Path(str(file) + ".aria2").exists():
+            continue
+        if exclude_non_dit and _is_non_dit_safetensor(file):
+            continue
+        rel = file.relative_to(root).as_posix()
+        items[rel] = file.resolve()
+    return items
+
+
+class Wan2GPH3Engine:
+    """Motor MiniMax-H3 usando DeepBeepMeep/Wan2GP (INT8 ConvRot + Qwen3-VL GGUF + Tensor Parallel)."""
+
+    name = "h3"
+
+    def __init__(self, wan2gp_dir: str):
+        import threading
+
+        _load_h3_settings_file()
+        self.wan2gp_dir = wan2gp_dir
+        on_kaggle = os.path.isdir("/kaggle/working")
+        default_base = "/tmp/.sys_core" if on_kaggle else ("/content/.sys_core" if os.path.isdir("/content") else "/tmp/.sys_core")
+        self.base_dir = os.environ.get("H3_BASE_DIR", default_base)
+        self.app_dir = os.environ.get("H3_APP_DIR", f"{self.base_dir}/.runtime_lib")
+        self.store_dir = os.environ.get("H3_STORE_DIR", f"{self.base_dir}/.data_vault")
+        self.models_dir = Path(os.environ.get("H3_MODELS_DIR") or f"{self.store_dir}/.models")
+        self.lora_dir = Path(os.environ.get("H3_LORAS_DIR") or os.environ.get("H3_LORA_DIR") or f"{self.store_dir}/.loras")
+        self.input_dir = Path(os.environ.get("H3_INPUT_DIR") or "/dev/shm/input")
+        self.temp_dir = Path(os.environ.get("H3_TEMP_DIR") or "/dev/shm/temp")
+        self.hf_home = os.environ.get("H3_HF_HOME") or f"{self.store_dir}/.hf_cache"
+
+        self.dit_file = (os.environ.get("H3_DIT_FILE") or os.environ.get("H3_TRANSFORMER_FILE") or "").strip()
+        self.te_file = (os.environ.get("H3_TE_FILE") or os.environ.get("H3_TEXT_FILE") or "qwen3vl-32B-MiniMax-H3-Q4_K_M.gguf").strip()
+        self.turbo_lora = os.environ.get("H3_TURBO_LORA", "").strip()
+        self.custom_base = os.environ.get("H3_CUSTOM_BASE", "fl2va").strip().lower()
+        steps_env = (os.environ.get("H3_CUSTOM_STEPS") or os.environ.get("H3_DEFAULT_STEPS") or "").strip()
+        self.default_steps = int(steps_env) if steps_env.isdigit() else 8
+        self.pin_te = os.environ.get("H3_PIN_TE", "1") == "1"
+        self.image_repo = os.environ.get("H3_IMAGE_REPO", "").strip()
+        self.repo = Path(self.dit_file).name if self.dit_file else "MiniMax-H3 (Wan2GP)"
+        self.offload = "mmgp-profile-4"
+        self.description = f"MiniMax-H3 Wan2GP Tensor-Parallel ({self.repo})"
+
+        self._load_lock = threading.Lock()
+        self._loaded_key: tuple[str, str] | None = None
+        self._rt: dict = {}
+
+    def _models(self) -> dict[str, Path]:
+        models = _scan_safetensors_recursive(self.models_dir, exclude_non_dit=True)
+        if self.dit_file:
+            cand = Path(self.dit_file)
+            if not cand.is_absolute():
+                cand = self.models_dir / self.dit_file
+            if cand.is_file():
+                try:
+                    key = cand.resolve().relative_to(self.models_dir.resolve()).as_posix()
+                except Exception:
+                    key = cand.name
+                models[key] = cand.resolve()
+        return models
+
+    def _default_model_id(self) -> str | None:
+        models = self._models()
+        if not models:
+            return None
+        if self.dit_file:
+            norm = self.dit_file.replace("\\", "/")
+            if norm in models:
+                return norm
+            base = Path(norm).name
+            for k in models:
+                if Path(k).name == base:
+                    return k
+        return next(iter(models))
+
+    def _local_loras(self) -> dict[str, Path]:
+        return _scan_safetensors_recursive(self.lora_dir, exclude_non_dit=False)
+
+    def _is_turbo_ckpt(self, model_id: str) -> bool:
+        low = model_id.lower()
+        return "turbo" in low or "fused" in low
+
+    def _model_type_for(self, model_id: str, mode: str) -> str:
+        low = model_id.lower()
+        if mode == "ref2va" or "ref2va" in low or (model_id == self._default_model_id() and self.custom_base == "ref2va"):
+            return "minimax_h3_ref2va_pruned"
+        return "minimax_h3_fl2va_pruned"
+
+    def catalog(self):
+        default_id = self._default_model_id()
+        model_list = []
+        for name in self._models():
+            low = name.lower()
+            is_ref = "ref2va" in low or (name == default_id and self.custom_base == "ref2va")
+            modes = ["ref2va"] if is_ref else ["t2va", "fl2va"]
+            steps = self.default_steps if name == default_id else (8 if ("turbo" in low or "8step" in low or "v18" in low) else 4)
+            model_list.append({"id": name, "modes": modes, "steps": steps})
+        local_loras = list(self._local_loras())
+        preset_loras = [k for k in _W2G_LORA_CATALOG if k not in local_loras]
+        samplers = ["res_multistep", "euler"] if self.custom_base == "ref2va" else ["euler", "res_multistep"]
+        return {
+            "models": model_list,
+            "loras": local_loras + preset_loras,
+            "defaultModel": default_id,
+            "imageEnabled": bool(self.image_repo),
+            "samplers": samplers,
+        }
+
+    def _resolve_model_path(self, model_id: str | None) -> tuple[str, Path]:
+        models = self._models()
+        if not models:
+            raise RuntimeError(f"Nenhum checkpoint .safetensors encontrado em {self.models_dir}.")
+        chosen = model_id or self._default_model_id()
+        if chosen in models:
+            return chosen, models[chosen]
+        base = Path(chosen).name if chosen else ""
+        for k, v in models.items():
+            if Path(k).name == base:
+                return k, v
+        raise ValueError("Checkpoint indisponível. Atualize o catálogo no Estúdio.")
+
+    def _resolve_te_path(self) -> str:
+        candidates = [
+            self.models_dir / "Qwen3-VL-32B-Instruct" / self.te_file,
+            self.models_dir / self.te_file,
+        ]
+        if Path(self.te_file).is_file():
+            candidates.insert(0, Path(self.te_file))
+        for cand in candidates:
+            if cand.is_file():
+                return str(cand.resolve())
+        for found in sorted(self.models_dir.rglob("*.gguf")):
+            if found.is_file():
+                return str(found.resolve())
+        raise FileNotFoundError(f"Text Encoder GGUF não encontrado em {self.models_dir} ({self.te_file}).")
+
+    def _fetch_lora(self, source: str) -> str:
+        local = self._local_loras()
+        if source in local:
+            return str(local[source])
+        base = Path(source).name
+        for k, p in local.items():
+            if Path(k).name == base:
+                return str(p)
+        if source in _W2G_LORA_CATALOG:
+            entry = _W2G_LORA_CATALOG[source]
+            from huggingface_hub import hf_hub_download
+
+            return hf_hub_download(repo_id=entry["repo"], filename=entry["file"], local_dir=str(self.lora_dir))
+        match = re.fullmatch(r"([\w.-]+/[\w.-]+)::([\w./-]+\.safetensors)", source)
+        if match and not any(part in {"", ".", ".."} for part in match[2].split("/")):
+            from huggingface_hub import hf_hub_download
+
+            return hf_hub_download(repo_id=match[1], filename=match[2], local_dir=str(self.lora_dir))
+        if source.startswith(("http://", "https://")):
+            import urllib.request
+
+            m = re.match(r"https?://huggingface\.co/([^/]+/[^/]+)/(?:resolve|blob)/[^/]+/(.+?)(?:\?.*)?$", source)
+            if m:
+                from huggingface_hub import hf_hub_download
+
+                return hf_hub_download(
+                    repo_id=m.group(1),
+                    filename=urllib.request.unquote(m.group(2)),
+                    local_dir=str(self.lora_dir),
+                )
+            self.lora_dir.mkdir(parents=True, exist_ok=True)
+            name = re.sub(r"[^A-Za-z0-9._-]", "_", os.path.basename(source.split("?")[0])) or "custom_lora.safetensors"
+            if not name.endswith(".safetensors"):
+                name += ".safetensors"
+            dest = self.lora_dir / name
+            if not dest.is_file():
+                part = str(dest) + ".part"
+                urllib.request.urlretrieve(source, part)
+                os.replace(part, str(dest))
+            return str(dest)
+        raise ValueError("Use um LoRA do catálogo, um preset, autor/repo::arquivo.safetensors ou URL .safetensors.")
+
+    @staticmethod
+    def _drop_file_cache(*roots):
+        for root in roots:
+            if not root or not os.path.isdir(root):
+                continue
+            for dirpath, _, files in os.walk(root, followlinks=True):
+                for name in files:
+                    try:
+                        fd = os.open(os.path.join(dirpath, name), os.O_RDONLY)
+                        try:
+                            os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+                        finally:
+                            os.close(fd)
+                    except (OSError, AttributeError):
+                        pass
+
+    def _unload(self):
+        import torch
+
+        rt = self._rt
+        if not rt:
+            return
+        try:
+            lr = rt.get("lora_runtime")
+            if lr is not None:
+                for h in list(lr.handles.values()):
+                    h.remove()
+                lr.handles.clear()
+                lr.loaded.clear()
+                lr.active.clear()
+        except Exception:
+            pass
+        try:
+            aux_offload = rt.get("aux_offload")
+            if aux_offload is not None:
+                aux_offload.unload_all()
+                if hasattr(aux_offload, "release"):
+                    aux_offload.release()
+        except Exception:
+            pass
+        for buf in rt.get("host_registered", []):
+            try:
+                torch.cuda.cudart().cudaHostUnregister(buf.data_ptr())
+            except Exception:
+                pass
+        rt.clear()
+        self._loaded_key = None
+        gc.collect()
+        if torch.cuda.is_available():
+            for idx in range(torch.cuda.device_count()):
+                with torch.cuda.device(idx):
+                    torch.cuda.empty_cache()
+
+    def _ensure_loaded(self, ckpt_path: Path, model_type: str, progress):
+        key = (str(ckpt_path.resolve()), model_type)
+        with self._load_lock:
+            if self._loaded_key == key and self._rt.get("pipeline") is not None:
+                return
+            self._unload()
+
+            import copy
+            import functools
+            import shutil
+            import sys
+            import threading
+            import torch
+
+            if not torch.cuda.is_available():
+                raise RuntimeError("O motor H3 precisa de uma GPU CUDA. Ative a GPU no notebook.")
+
+            self.input_dir.mkdir(parents=True, exist_ok=True)
+            self.temp_dir.mkdir(parents=True, exist_ok=True)
+            self.models_dir.mkdir(parents=True, exist_ok=True)
+            self.lora_dir.mkdir(parents=True, exist_ok=True)
+
+            os.environ["HF_HOME"] = self.hf_home
+            os.environ["TMPDIR"] = str(self.temp_dir)
+            os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
+            os.environ.setdefault("HF_HUB_DISABLE_PROGRESS_BARS", "1")
+            os.environ.setdefault("HF_XET_HIGH_PERFORMANCE", "1")
+
+            if self.wan2gp_dir not in sys.path:
+                sys.path.insert(0, self.wan2gp_dir)
+            os.chdir(self.wan2gp_dir)
+
+            n_gpus = torch.cuda.device_count()
+            multi_gpu = n_gpus >= 2
+            dit_dev = torch.device("cuda", 0)
+            main_dev = torch.device("cuda", 1) if multi_gpu else torch.device("cuda", 0)
+            devices = (dit_dev, main_dev) if multi_gpu else (main_dev,)
+            torch.cuda.set_device(main_dev)
+
+            torch.backends.cuda.enable_flash_sdp(False)
+            torch.backends.cuda.enable_mem_efficient_sdp(True)
+            torch.backends.cuda.enable_math_sdp(True)
+            torch.backends.cudnn.benchmark = False
+
+            props = torch.cuda.get_device_properties(0)
+            if props.major < 8 and not getattr(torch.nn.Conv2d._conv_forward, "_h3_turing_fp32", False):
+                def _conv_fp32_on_turing(original):
+                    def forward(self_m, inp, weight, bias):
+                        if inp.is_cuda and inp.dtype == torch.bfloat16:
+                            bias32 = None if bias is None else bias.float()
+                            return original(self_m, inp.float(), weight.float(), bias32).to(torch.bfloat16)
+                        return original(self_m, inp, weight, bias)
+                    forward._h3_turing_fp32 = True
+                    return forward
+
+                for conv_cls in (torch.nn.Conv1d, torch.nn.Conv2d, torch.nn.Conv3d):
+                    conv_cls._conv_forward = _conv_fp32_on_turing(conv_cls._conv_forward)
+
+            progress(0.03, f"carregando Wan2GP ({ckpt_path.name})…")
+
+            from mmgp import offload, quant_router
+
+            try:
+                quant_router.unregister_handler(".fp8_quanto_bridge")
+            except Exception:
+                pass
+            for handler_name in ("shared.qtypes.int8_convrot", "shared.qtypes.gguf"):
+                quant_router.register_handler(handler_name)
+            from shared.qtypes import gguf as gguf_handler
+
+            quant_router.register_file_extension("gguf", gguf_handler)
+
+            from shared.kernels import int8_backend
+
+            try:
+                int8_backend.configure("auto", 1)
+            except Exception as exc:
+                print(f"[Wan2GP] INT8 kernels indisponíveis, usando fallback PyTorch: {exc}", flush=True)
+            int8_backend._SCRATCH_BYTES = 128 * 1024 * 1024
+            int8_label = {"kitchen": "Comfy Kitchen INT8 tensor cores", "triton": "Triton INT8 kernels"}.get(
+                int8_backend._backend, "PyTorch INT8 fallback"
+            )
+            offload.shared_state["_attention"] = "sdpa"
+
+            from shared.utils import files_locator as fl
+
+            fl.set_checkpoints_paths([str(self.models_dir), str(self.lora_dir), "ckpts", "."])
+
+            import models.minimax_h3.minimax_h3_main as h3_main
+            import models.minimax_h3.transformer as h3_transformer
+            from models.minimax_h3 import pipeline as h3_pipeline
+            from models.minimax_h3.minimax_h3_handler import family_handler
+            from models.minimax_h3.minimax_h3_main import VIDEO_VAE_INT8_FILE
+            from models.minimax_h3.transformer import MLP as H3MLP, Attention as H3Attention, _gated_residual, _norm_modulate, _take
+            from shared.qtypes.int8_convrot import _rotate_activation
+
+            h3_main._load_latent_upscaler = lambda *args, **kwargs: None
+
+            if not getattr(h3_main._strip_wrappers, "_h3_stripped", False):
+                orig_strip_wrappers = h3_main._strip_wrappers
+
+                def _strip_wrappers(state_dict, *args, **kwargs):
+                    for k in [key for key in state_dict if key.endswith(("adaln_basis", "adaln_mean"))]:
+                        state_dict.pop(k)
+                    return orig_strip_wrappers(state_dict, *args, **kwargs)
+
+                _strip_wrappers._h3_stripped = True
+                h3_main._strip_wrappers = _strip_wrappers
+
+            def _gemm_seconds(dtype, m=512, k=5120, n=25600, reps=3):
+                a = torch.randn(m, k, device=main_dev, dtype=dtype)
+                b = torch.randn(n, k, device=main_dev, dtype=dtype)
+                torch.nn.functional.linear(a, b)
+                torch.cuda.synchronize(main_dev)
+                t = time.time()
+                for _ in range(reps):
+                    torch.nn.functional.linear(a, b)
+                torch.cuda.synchronize(main_dev)
+                return (time.time() - t) / reps
+
+            try:
+                bf16_s, fp32_s = _gemm_seconds(torch.bfloat16), _gemm_seconds(torch.float32)
+                te_dtype = torch.float32 if fp32_s < bf16_s else torch.bfloat16
+                print(
+                    f"[Wan2GP] Text encoder GEMM ({props.name}): BF16 {bf16_s * 1000:.0f} ms, FP32 {fp32_s * 1000:.0f} ms -> "
+                    f"{'FP32' if te_dtype == torch.float32 else 'BF16'}",
+                    flush=True,
+                )
+            except Exception as exc:
+                te_dtype = torch.bfloat16
+                print(f"[Wan2GP] GEMM benchmark falhou ({exc}); usando BF16 no text encoder", flush=True)
+            torch.cuda.empty_cache()
+
+            if not getattr(h3_main._load_text_encoder, "_h3_te_patched", False):
+                orig_load_te = h3_main._load_text_encoder
+
+                def _patched_load_te(filename, _dtype):
+                    return orig_load_te(filename, te_dtype)
+
+                _patched_load_te._h3_te_patched = True
+                h3_main._load_text_encoder = _patched_load_te
+
+            te_path = self._resolve_te_path()
+            model_def = family_handler.query_model_def(model_type, {})
+            model_def["qkv_splitting"] = False
+            vae_int8_candidate = self.models_dir / VIDEO_VAE_INT8_FILE
+            if vae_int8_candidate.is_file():
+                model_def["video_vae_file"] = VIDEO_VAE_INT8_FILE
+            elif (self.models_dir / "minimax_h3" / "minimax_h3_video_vae_int8_convrot.safetensors").is_file():
+                model_def["video_vae_file"] = "minimax_h3/minimax_h3_video_vae_int8_convrot.safetensors"
+
+            print(f"[Wan2GP] Carregando {ckpt_path.name} ({model_type}) + {Path(te_path).name}...", flush=True)
+            pipeline, _ = family_handler.load_model(
+                model_filename=[str(ckpt_path)],
+                model_type=model_type,
+                base_model_type=model_type,
+                model_def=model_def,
+                dtype=torch.bfloat16,
+                VAE_dtype=torch.float32,
+                text_encoder_filename=te_path,
+            )
+            transformer = pipeline.transformer
+            transformer.cache = None
+
+            for mod in transformer.modules():
+                lock = getattr(mod, "_lock_dtype", None)
+                if lock is not None and isinstance(mod, torch.nn.Linear) and mod.weight.dtype.is_floating_point:
+                    mod.to(lock)
+
+            tp_cache = {"rope": None, "rope_copy": None, "temb": None, "temb_copy": None, "src": None, "replica": None}
+            long_video = {"on": False, "rows": 8192}
+
+            def _row_chunks(n):
+                step = long_video["rows"]
+                return [(a, min(n, a + step)) for a in range(0, n, step)]
+
+            def _slice_segments(segments, a, b):
+                return [(max(s0, a) - a, min(s1, b) - a, row) for s0, s1, row in segments if min(s1, b) > max(s0, a)]
+
+            def _apply_rope(query, key, rope):
+                pairs = rope.shape[-2]
+                cosine, sine = rope[..., 0], rope[..., 1]
+                scratch = torch.empty_like(query[..., :pairs])
+                for tensor in (query, key):
+                    first, second = tensor[..., :pairs], tensor[..., pairs:2 * pairs]
+                    scratch.copy_(first)
+                    first.mul_(cosine).addcmul_(second, sine, value=-1)
+                    second.mul_(cosine).addcmul_(scratch, sine)
+
+            class Int8Shard(torch.nn.Module):
+                def __init__(self_m, linear, device, rows=None, cols=None):
+                    super().__init__()
+                    data, scale = linear.weight._data, linear.weight._scale.reshape(-1)
+                    if rows is not None:
+                        data, scale = data.index_select(0, rows), scale.index_select(0, rows)
+                    if cols is not None:
+                        data = data[:, cols]
+                    self_m.register_buffer("qdata", data.contiguous().to(device, copy=True), persistent=False)
+                    self_m.register_buffer("qscale", scale.float().contiguous().to(device, copy=True), persistent=False)
+                    self_m.group = int(getattr(linear, "_convrot_group_size", 0) or 0)
+                    self_m.out_features, self_m.in_features = self_m.qdata.shape
+
+                def forward(self_m, x):
+                    x2 = x.reshape(-1, self_m.in_features)
+                    if int8_backend.kitchen_enabled() and self_m.group == 256 and x2.is_cuda:
+                        out = int8_backend._linear_impl(x2, self_m.qdata, self_m.qscale, None, True)
+                    else:
+                        weight = self_m.qdata.to(x2.dtype) * self_m.qscale.to(x2.dtype)[:, None]
+                        out = torch.nn.functional.linear(_rotate_activation(x2, self_m.group), weight)
+                    return out.reshape(*x.shape[:-1], self_m.out_features)
+
+            class DenseShard(torch.nn.Module):
+                def __init__(self_m, linear, device, rows=None, cols=None):
+                    super().__init__()
+                    w = linear.weight.detach()
+                    if rows is not None:
+                        w = w.index_select(0, rows)
+                    if cols is not None:
+                        w = w[:, cols]
+                    b = linear.bias.detach() if getattr(linear, "bias", None) is not None else None
+                    if b is not None and rows is not None:
+                        b = b.index_select(0, rows)
+                    self_m.register_buffer("weight", w.contiguous().to(device, copy=True), persistent=False)
+                    if b is not None:
+                        self_m.register_buffer("bias", b.contiguous().to(device, copy=True), persistent=False)
+                    else:
+                        self_m.bias = None
+                    self_m.out_features, self_m.in_features = self_m.weight.shape
+
+                def forward(self_m, x):
+                    b = self_m.bias.to(x.dtype) if self_m.bias is not None else None
+                    return torch.nn.functional.linear(x, self_m.weight.to(x.dtype), b)
+
+            def _make_shard(linear, device, rows=None, cols=None):
+                if hasattr(linear.weight, "_data") and hasattr(linear.weight, "_scale"):
+                    return Int8Shard(linear, device, rows=rows, cols=cols)
+                return DenseShard(linear, device, rows=rows, cols=cols)
+
+            def _copy_to(value, dev, slot):
+                if value is None:
+                    return None
+                first = value[0] if isinstance(value, tuple) else value
+                if first.device == dev:
+                    return value
+                if tp_cache[slot] is not first:
+                    tp_cache[slot] = first
+                    tp_cache[slot + "_copy"] = tuple(v.to(dev) for v in value) if isinstance(value, tuple) else value.to(dev)
+                return tp_cache[slot + "_copy"]
+
+            def _all_reduce_residual(hiddens, partials, gates, segments):
+                incoming = [
+                    partials[1].to(devices[0], non_blocking=True, copy=True),
+                    partials[0].to(devices[1], non_blocking=True, copy=True),
+                ]
+                out = []
+                for s, dev in enumerate(devices):
+                    with torch.cuda.device(dev):
+                        branch = partials[s].add_(incoming[s])
+                        out.append(_gated_residual([hiddens[s]], [gates[s]], [branch], segments))
+                return out
+
+            def _sliced_attention(shard, hidden, mod, segments, rope):
+                attn = shard.attn
+                rows, heads, dim = hidden.shape[0], attn.heads, attn.head_dim
+                inner = heads * dim
+                if isinstance(rope, tuple):
+                    rope = rope[0]
+                q, k, v = (torch.empty(1, rows, heads, dim, device=hidden.device, dtype=torch.float16) for _ in range(3))
+                for a, b in _row_chunks(rows):
+                    h = _norm_modulate(shard.norm1, hidden[a:b], [mod[0], mod[1]], _slice_segments(segments, a, b))
+                    qkv = attn.qkv_proj(h)
+                    del h
+                    query, key, value = (t.view(1, b - a, heads, dim) for t in qkv.split(inner, dim=-1))
+                    query, key = attn.q_norm(query), attn.k_norm(key)
+                    if rope is not None:
+                        _apply_rope(query, key, rope[:, a:b])
+                    q[:, a:b].copy_(query)
+                    k[:, a:b].copy_(key)
+                    v[:, a:b].copy_(value)
+                    del qkv, query, key, value
+                qkv_list = [q, k, v]
+                del q, k, v
+                out = h3_transformer.pay_attention(qkv_list, recycle_q=True)[0]
+                partial = torch.empty_like(hidden)
+                for a, b in _row_chunks(rows):
+                    partial[a:b] = attn.out_proj(out[a:b].reshape(b - a, inner).to(hidden.dtype))
+                return partial
+
+            def _sliced_mlp(shard, hidden, mod, segments):
+                partial = torch.empty_like(hidden)
+                for a, b in _row_chunks(hidden.shape[0]):
+                    h = _norm_modulate(shard.norm2, hidden[a:b], [mod[3], mod[4]], _slice_segments(segments, a, b))
+                    partial[a:b] = shard.mlp([h])
+                return partial
+
+            def _all_reduce_sliced(hiddens, partials, gates, segments):
+                for a, b in _row_chunks(hiddens[0].shape[0]):
+                    incoming = [
+                        partials[1][a:b].to(devices[0], non_blocking=True, copy=True),
+                        partials[0][a:b].to(devices[1], non_blocking=True, copy=True),
+                    ]
+                    for s, dev in enumerate(devices):
+                        with torch.cuda.device(dev):
+                            partials[s][a:b].add_(incoming[s])
+                    del incoming
+                out = []
+                for s, dev in enumerate(devices):
+                    with torch.cuda.device(dev):
+                        out.append(_gated_residual([hiddens[s]], [gates[s]], [partials[s]], segments))
+                return out
+
+            class TPBlock(torch.nn.Module):
+                def __init__(self_m, block):
+                    super().__init__()
+                    attn, mlp = block.attn, block.mlp
+                    heads, head_dim = attn.heads, attn.head_dim
+                    inner, ffn, hidden = heads * head_dim, mlp.ffn, mlp.hidden
+                    half_inner, half_ffn = inner // 2, ffn // 2
+                    self_m.splits = []
+                    shards = []
+                    for s, dev in enumerate(devices):
+                        h_idx = torch.arange(s * half_inner, (s + 1) * half_inner)
+                        f_idx = torch.arange(s * half_ffn, (s + 1) * half_ffn)
+                        qkv_rows = torch.cat((h_idx, h_idx + inner, h_idx + 2 * inner))
+                        fc1_rows = torch.cat((f_idx, f_idx + ffn))
+                        out_cols = slice(s * half_inner, (s + 1) * half_inner)
+                        fc2_cols = slice(s * half_ffn, (s + 1) * half_ffn)
+                        self_m.splits.append({"qkv": qkv_rows, "fc1": fc1_rows, "out": out_cols, "fc2": fc2_cols})
+                        with torch.device("meta"):
+                            sattn = H3Attention(hidden, heads // 2, head_dim, attn.q_norm.eps, dtype=torch.bfloat16)
+                            smlp = H3MLP(hidden, half_ffn, mlp.chunk_size, dtype=torch.bfloat16)
+                        sattn.qkv_proj = _make_shard(attn.qkv_proj, dev, rows=qkv_rows)
+                        sattn.out_proj = _make_shard(attn.out_proj, dev, cols=out_cols)
+                        sattn.q_norm = copy.deepcopy(attn.q_norm).to(dev)
+                        sattn.k_norm = copy.deepcopy(attn.k_norm).to(dev)
+                        smlp.fc1 = _make_shard(mlp.fc1, dev, rows=fc1_rows)
+                        smlp.fc2 = _make_shard(mlp.fc2, dev, cols=fc2_cols)
+                        shard = torch.nn.Module()
+                        shard.attn, shard.mlp = sattn, smlp
+                        shard.norm1 = copy.deepcopy(block.norm1).to(dev)
+                        shard.norm2 = copy.deepcopy(block.norm2).to(dev)
+                        shard.adaln_proj = copy.deepcopy(block.adaln_proj).to(dev)
+                        shards.append(shard)
+                    self_m.shards = torch.nn.ModuleList(shards)
+                    self_m.dims = {"qkv": (hidden, 3 * inner), "out": (inner, hidden), "fc1": (hidden, 2 * ffn), "fc2": (ffn, hidden)}
+
+                @property
+                def attn(self_m):
+                    return self_m.shards[1].attn
+
+                def forward(self_m, x_list, temb, segments, rope, residual_signature_elements=0):
+                    if residual_signature_elements:
+                        raise RuntimeError("First Block Cache não é suportado pelo DiT Tensor-Parallel.")
+                    hidden = _take(x_list)
+                    hidden = hidden if hidden.device == main_dev else hidden.to(main_dev)
+                    replica = tp_cache["replica"] if tp_cache["src"] is hidden else hidden.to(dit_dev, copy=True)
+                    hiddens = [replica, hidden]
+                    tembs = [_copy_to(temb, dit_dev, "temb"), temb]
+                    ropes = [_copy_to(rope, dit_dev, "rope"), rope]
+                    if long_video["on"]:
+                        return self_m._forward_sliced(hiddens, tembs, ropes, segments)
+                    mods, partials = [], []
+                    for s, dev in enumerate(devices):
+                        shard = self_m.shards[s]
+                        with torch.cuda.device(dev):
+                            mod = shard.adaln_proj(tembs[s])
+                            mods.append(mod)
+                            h = _norm_modulate(shard.norm1, hiddens[s], [mod[0], mod[1]], segments)
+                            partials.append(shard.attn([h], rope=ropes[s]))
+                    hiddens = _all_reduce_residual(hiddens, partials, [m[2] for m in mods], segments)
+                    partials = []
+                    for s, dev in enumerate(devices):
+                        shard = self_m.shards[s]
+                        with torch.cuda.device(dev):
+                            h = _norm_modulate(shard.norm2, hiddens[s], [mods[s][3], mods[s][4]], segments)
+                            partials.append(shard.mlp([h]))
+                    hiddens = _all_reduce_residual(hiddens, partials, [m[5] for m in mods], segments)
+                    tp_cache["src"], tp_cache["replica"] = hiddens[1], hiddens[0]
+                    return hiddens[1]
+
+                def _forward_sliced(self_m, hiddens, tembs, ropes, segments):
+                    mods, partials = [], []
+                    for s, dev in enumerate(devices):
+                        with torch.cuda.device(dev):
+                            mods.append(self_m.shards[s].adaln_proj(tembs[s]))
+                            partials.append(_sliced_attention(self_m.shards[s], hiddens[s], mods[s], segments, ropes[s]))
+                    hiddens = _all_reduce_sliced(hiddens, partials, [m[2] for m in mods], segments)
+                    partials = []
+                    for s, dev in enumerate(devices):
+                        with torch.cuda.device(dev):
+                            partials.append(_sliced_mlp(self_m.shards[s], hiddens[s], mods[s], segments))
+                    hiddens = _all_reduce_sliced(hiddens, partials, [m[5] for m in mods], segments)
+                    tp_cache["src"], tp_cache["replica"] = hiddens[1], hiddens[0]
+                    return hiddens[1]
+
+            num_blocks = len(transformer.blocks)
+            if multi_gpu:
+                progress(0.08, f"dividindo {num_blocks} blocos DiT entre 2 GPUs…")
+                for i in range(num_blocks):
+                    transformer.blocks[i] = TPBlock(transformer.blocks[i])
+                for name, child in transformer.named_children():
+                    if name not in ("blocks", "token_refiner"):
+                        child.to(main_dev)
+                for name, buf in list(transformer.named_buffers(recurse=False)):
+                    transformer._buffers[name] = buf.to(main_dev)
+                gc.collect()
+            else:
+                print("[Wan2GP] Apenas 1 GPU detectada; usando offload mmgp sem split TP.", flush=True)
+
+            host_registered = []
+            pinned_bytes = {}
+
+            def _dont_fork(ptr, nbytes):
+                try:
+                    import ctypes
+                    page = os.sysconf("SC_PAGE_SIZE")
+                    start = -(-ptr // page) * page
+                    end = (ptr + nbytes) // page * page
+                    if end > start:
+                        ctypes.CDLL("libc.so.6").madvise(ctypes.c_void_p(start), ctypes.c_size_t(end - start), 10)
+                except Exception:
+                    pass
+
+            def pinned_empty_exact(nbytes):
+                t = torch.empty(nbytes, dtype=torch.uint8)
+                torch.cuda.check_error(torch.cuda.cudart().cudaHostRegister(t.data_ptr(), nbytes, 0))
+                _dont_fork(t.data_ptr(), nbytes)
+                host_registered.append(t)
+                return t
+
+            torch_empty_orig = torch.empty
+
+            def _empty_exact_pinned(*size, pin_memory=False, **kwargs):
+                n = size[0] if len(size) == 1 and isinstance(size[0], int) else 0
+                if pin_memory and n > 0 and n & (n - 1) and kwargs.get("dtype") == torch.uint8:
+                    try:
+                        return pinned_empty_exact(n)
+                    except Exception:
+                        pass
+                return torch_empty_orig(*size, pin_memory=pin_memory, **kwargs)
+
+            refiner = transformer.token_refiner
+            ref_list = list(refiner.parameters())
+            ref_offsets, ref_total = [], 0
+            for p_ref in ref_list:
+                ref_offsets.append(ref_total)
+                ref_total += -(-p_ref.numel() * p_ref.element_size() // 64) * 64
+            try:
+                ref_buf = pinned_empty_exact(ref_total)
+                refiner_params = []
+                for p_ref, off in zip(ref_list, ref_offsets):
+                    cpu_view = ref_buf[off:off + p_ref.numel() * p_ref.element_size()].view(p_ref.dtype).view(p_ref.shape)
+                    cpu_view.copy_(p_ref.data)
+                    refiner_params.append((p_ref, cpu_view))
+            except Exception as exc:
+                print(f"[Wan2GP] Pinning exato indisponível ({exc}); usando pin_memory padrão", flush=True)
+                refiner_params = [(p_ref, p_ref.data.to("cpu").pin_memory()) for p_ref in ref_list]
+            pinned_bytes["token refiner"] = ref_total
+            for p_ref, cpu_view in refiner_params:
+                p_ref.data = cpu_view
+
+            orig_preprocess_text = transformer.preprocess_text_embeds
+
+            def _preprocess_text_embeds(text_states):
+                if text_states.shape[-1] == transformer.hidden_size:
+                    return text_states
+                for p_ref, cpu_view in refiner_params:
+                    p_ref.data = cpu_view.to(main_dev, non_blocking=True)
+                try:
+                    return orig_preprocess_text(text_states.to(main_dev))
+                finally:
+                    for p_ref, cpu_view in refiner_params:
+                        p_ref.data = cpu_view
+
+            transformer.preprocess_text_embeds = _preprocess_text_embeds
+
+            pipeline.audio_vae._convertWeightsFloatTo = None
+            aux_pipe = {
+                "text_encoder": pipeline.text_encoder.language_model,
+                "vision_encoder": pipeline.text_encoder.visual,
+                "vae": pipeline.video_decoder,
+                "video_encoder": pipeline.video_encoder,
+                "audio_vae": pipeline.audio_vae,
+            }
+            if not multi_gpu:
+                aux_pipe["transformer"] = transformer
+            pipeline.video_decoder._budget = 0
+            if te_dtype == torch.float32:
+                pipeline.text_encoder.language_model._convertWeightsFloatTo = None
+                pipeline.text_encoder.visual._convertWeightsFloatTo = None
+
+            pin_targets = (["text_encoder"] if self.pin_te else []) + ["vae"]
+            progress(0.11, "fixando text encoder e VAE na RAM…")
+            try:
+                torch.empty = _empty_exact_pinned
+                try:
+                    aux_offload = offload.profile(
+                        aux_pipe,
+                        profile_no=4,
+                        quantizeTransformer=False,
+                        convertWeightsFloatTo=torch.bfloat16,
+                        pinnedMemory=pin_targets,
+                        asyncTransfers=True,
+                        verboseLevel=-1,
+                        budgets={"text_encoder": 1500, "vision_encoder": 0, "*": 3000},
+                    )
+                finally:
+                    torch.empty = torch_empty_orig
+            except Exception as exc:
+                print(f"[Wan2GP] Pinning falhou ({exc}); usando RAM normal", flush=True)
+                aux_offload = offload.profile(
+                    aux_pipe,
+                    profile_no=4,
+                    quantizeTransformer=False,
+                    convertWeightsFloatTo=torch.bfloat16,
+                    pinnedMemory=False,
+                    asyncTransfers=True,
+                    verboseLevel=-1,
+                    budgets={"text_encoder": 1500, "vision_encoder": 0, "*": 3000},
+                )
+            pipeline.set_offload_handoff(aux_offload, None)
+            pinned_bytes["video decoder"] = getattr(aux_pipe["vae"], "_pinned_bytes", 0)
+            if hasattr(torch._C, "_host_emptyCache"):
+                torch._C._host_emptyCache()
+            gc.collect()
+            for d in devices:
+                with torch.cuda.device(d):
+                    torch.cuda.empty_cache()
+
+            lora_prefixes = ("model.diffusion_model.", "diffusion_model.", "base_model.model.", "transformer.", "model.")
+            lora_suffixes = {
+                ".default.weight": ".weight",
+                ".lora.A.weight": ".lora_A.weight",
+                ".lora.B.weight": ".lora_B.weight",
+                ".lora.down.weight": ".lora_down.weight",
+                ".lora.up.weight": ".lora_up.weight",
+            }
+            lora_rows = 8192
+
+            class LoraRuntime:
+                def __init__(self_l, model, mtype):
+                    self_l.model = model
+                    self_l.model_type = mtype
+                    self_l.targets = {}
+                    for name, module in model.named_modules():
+                        if isinstance(module, torch.nn.Linear) and not name.startswith("blocks."):
+                            w = getattr(module, "weight", None)
+                            dev = main_dev if name.startswith("token_refiner") or w is None or not getattr(w, "is_cuda", False) else w.device
+                            dt = torch.float32 if (w is not None and getattr(w, "dtype", None) == torch.float32) else torch.bfloat16
+                            self_l.targets[name] = (module.in_features, module.out_features, [(module, dev, dt, None, None)])
+                    if multi_gpu:
+                        for i, block in enumerate(model.blocks):
+                            for short, attr, kind in (
+                                ("qkv", "attn.qkv_proj", "rows"),
+                                ("out", "attn.out_proj", "cols"),
+                                ("fc1", "mlp.fc1", "rows"),
+                                ("fc2", "mlp.fc2", "cols"),
+                            ):
+                                parts = [
+                                    (
+                                        functools.reduce(getattr, attr.split("."), block.shards[s]),
+                                        devices[s],
+                                        torch.bfloat16,
+                                        kind,
+                                        block.splits[s][short],
+                                    )
+                                    for s in range(2)
+                                ]
+                                self_l.targets[f"blocks.{i}.{attr}"] = (*block.dims[short], parts)
+                            adaln = [(block.shards[s].adaln_proj.linear, devices[s], torch.float32, None, None) for s in range(2)]
+                            first = adaln[0][0]
+                            self_l.targets[f"blocks.{i}.adaln_proj.linear"] = (first.in_features, first.out_features, adaln)
+                    else:
+                        for name, module in model.named_modules():
+                            if name.startswith("blocks.") and hasattr(module, "in_features") and hasattr(module, "out_features"):
+                                dt = torch.float32 if name.endswith("adaln_proj.linear") else torch.bfloat16
+                                self_l.targets[name] = (module.in_features, module.out_features, [(module, main_dev, dt, None, None)])
+                    self_l.loaded = {}
+                    self_l.strength = {}
+                    self_l.active = {}
+                    self_l.handles = {}
+
+                def _normalize(self_l, state_dict):
+                    out = {}
+                    for k_raw, value in state_dict.items():
+                        k_norm = k_raw
+                        for prefix in lora_prefixes:
+                            if k_norm.startswith(prefix):
+                                k_norm = k_norm[len(prefix):]
+                                break
+                        for src, dst in lora_suffixes.items():
+                            if k_norm.endswith(src):
+                                k_norm = k_norm[:-len(src)] + dst
+                                break
+                        out[k_norm] = value
+                    return self_l.model.preprocess_loras(self_l.model_type, out)
+
+                def _iter_groups(self_l, path):
+                    from safetensors import safe_open
+
+                    with safe_open(path, framework="pt", device="cpu") as f:
+                        batches = {}
+                        for k in f.keys():
+                            m = re.search(r"blocks[._](\d+)[._]", k)
+                            batches.setdefault(("refiner" if "refiner" in k else "block", int(m.group(1))) if m else ("other", 0), []).append(k)
+                        for keys in batches.values():
+                            groups = {}
+                            for k, v in self_l._normalize({k: f.get_tensor(k) for k in keys}).items():
+                                for down, up in (("lora_A.weight", "lora_B.weight"), ("lora_down.weight", "lora_up.weight")):
+                                    if k.endswith("." + down):
+                                        groups.setdefault(k[:-len(down) - 1], {})["A"] = v
+                                    elif k.endswith("." + up):
+                                        groups.setdefault(k[:-len(up) - 1], {})["B"] = v
+                                if k.endswith(".alpha"):
+                                    groups.setdefault(k[:-len(".alpha")], {})["alpha"] = float(v.item() if torch.is_tensor(v) else v)
+                                elif k.endswith(".diff_b"):
+                                    groups.setdefault(k[:-len(".diff_b")], {})["diff_b"] = v
+                            yield from groups.items()
+
+                @staticmethod
+                def _segments(A, B):
+                    r3, o3 = A.shape[0], B.shape[0]
+                    if r3 % 3 == 0 and o3 % 3 == 0 and r3 >= 3:
+                        r, o = r3 // 3, o3 // 3
+                        off = [B[i * o:(i + 1) * o, j * r:(j + 1) * r] for i in range(3) for j in range(3) if i != j]
+                        if all(not bool(t.any()) for t in off):
+                            return [(A[i * r:(i + 1) * r], B[i * o:(i + 1) * o, i * r:(i + 1) * r], i * o, (i + 1) * o) for i in range(3)]
+                    return [(A, B, 0, o3)]
+
+                def load(self_l, key_name, path):
+                    adapters, layers, skipped = [], 0, 0
+                    for name, g in self_l._iter_groups(path):
+                        target = self_l.targets.get(name)
+                        A, B, diff_b = g.get("A"), g.get("B"), g.get("diff_b")
+                        if target is None or (A is None) != (B is None) or (A is None and diff_b is None):
+                            skipped += 1
+                            continue
+                        in_f, out_f, parts = target
+                        if A is not None and (A.shape[1] != in_f or B.shape[0] != out_f or A.shape[0] != B.shape[1]):
+                            skipped += 1
+                            continue
+                        alpha_scale = g["alpha"] / A.shape[0] if A is not None and "alpha" in g else 1.0
+                        segments = self_l._segments(A, B) if A is not None else []
+                        for n, (module, dev, dt, kind, index) in enumerate(parts):
+                            segs, d = [], diff_b
+                            if dt == torch.bfloat16:
+                                dt = torch.float16
+                            for a, b, o0, o1 in segments:
+                                if kind == "rows":
+                                    pos = ((index >= o0) & (index < o1)).nonzero().flatten()
+                                    if not len(pos):
+                                        continue
+                                    b, o0, o1 = b.index_select(0, index[pos] - o0), int(pos[0]), int(pos[-1]) + 1
+                                elif kind == "cols":
+                                    a = a[:, index]
+                                segs.append((a.to(dev, dt).contiguous(), b.to(dev, dt).contiguous(), o0, o1))
+                            if kind == "rows" and diff_b is not None:
+                                d = diff_b.index_select(0, index)
+                            elif kind == "cols":
+                                d = diff_b if n == 0 else None
+                            adapters.append((module, segs, alpha_scale, None if d is None else d.to(dev, dt)))
+                        layers += 1
+                    if not adapters:
+                        raise ValueError(f"Nenhuma camada deste LoRA corresponde ao MiniMax H3 ({skipped} grupos verificados).")
+                    self_l.loaded[key_name] = adapters
+                    print(f"[Wan2GP] LoRA '{key_name}': {layers} camadas carregadas", flush=True)
+
+                def _hook(self_l, module_id):
+                    def hook(_module, args, output):
+                        adapters = self_l.active.get(module_id)
+                        if not adapters:
+                            return output
+                        x = args[0]
+                        x2 = x.reshape(-1, x.shape[-1])
+                        out2 = output.view(-1, output.shape[-1])
+                        for key_name, segments, alpha_scale, diff_b in adapters:
+                            s = self_l.strength.get(key_name, 0.0) * alpha_scale
+                            if s == 0.0:
+                                continue
+                            if segments and segments[0][0].dtype == torch.float16:
+                                pre = 1.0 / 512 if x2.shape[-1] > 8192 else 1.0 / 64
+                                for start in range(0, x2.shape[0], lora_rows):
+                                    end = min(x2.shape[0], start + lora_rows)
+                                    xs = (x2[start:end] * pre).to(torch.float16)
+                                    for a16, b16, o0, o1 in segments:
+                                        delta = (xs @ a16.t()) @ b16.t()
+                                        out2[start:end, o0:o1].add_(delta.to(out2.dtype), alpha=s / pre)
+                                        del delta
+                                    del xs
+                            elif segments:
+                                for start in range(0, x2.shape[0], lora_rows):
+                                    end = min(x2.shape[0], start + lora_rows)
+                                    xf = x2[start:end].float()
+                                    for a32, b32, o0, o1 in segments:
+                                        out2[start:end, o0:o1].add_(((xf @ a32.float().t()) @ b32.float().t()).mul_(s).to(out2.dtype))
+                                    del xf
+                            if diff_b is not None:
+                                out2.add_(diff_b, alpha=s)
+                        return output
+                    return hook
+
+                def apply(self_l, selections):
+                    for k_old in [k for k in self_l.loaded if k not in selections]:
+                        del self_l.loaded[k_old]
+                    for k_new, (path, strength) in selections.items():
+                        if k_new not in self_l.loaded:
+                            self_l.load(k_new, path)
+                        self_l.strength[k_new] = float(strength)
+                    self_l.active, modules = {}, {}
+                    for k_name, adapters in self_l.loaded.items():
+                        for module, segments, alpha_scale, diff_b in adapters:
+                            self_l.active.setdefault(id(module), []).append((k_name, segments, alpha_scale, diff_b))
+                            modules[id(module)] = module
+                    for module_id in list(self_l.handles):
+                        if module_id not in self_l.active:
+                            self_l.handles.pop(module_id).remove()
+                    for module_id, module in modules.items():
+                        if module_id not in self_l.handles:
+                            self_l.handles[module_id] = module.register_forward_hook(self_l._hook(module_id))
+                    gc.collect()
+                    for dev in devices:
+                        with torch.cuda.device(dev):
+                            torch.cuda.empty_cache()
+
+            lora_runtime = LoraRuntime(transformer, model_type)
+
+            import shared.attention as w2g_attention
+
+            orig_pay_attention = w2g_attention.pay_attention
+            attention_mode = {"dit": "sdpa"}
+            attn_chunk_bytes = 640 * 2**20
+
+            def gemm_attention(q, k, v):
+                batch, length, heads, dim = q.shape
+                keys = k.shape[1]
+                rows = max(64, min(length, attn_chunk_bytes // (4 * heads * keys)))
+                out = torch.empty_like(q)
+                q = q * (dim ** -0.5)
+                for b in range(batch):
+                    q_b, k_t, v_b = q[b].transpose(0, 1), k[b].permute(1, 2, 0), v[b].transpose(0, 1)
+                    for start in range(0, length, rows):
+                        probs = torch.softmax(torch.matmul(q_b[:, start:start + rows], k_t), dim=-1)
+                        out[b, start:start + rows] = torch.matmul(probs, v_b).transpose(0, 1)
+                        del probs
+                return out
+
+            def _fast_pay_attention(qkv_list, *args, **kwargs):
+                if (
+                    attention_mode["dit"] != "gemm"
+                    or args
+                    or kwargs.get("attention_mask") is not None
+                    or kwargs.get("causal")
+                    or kwargs.get("q_lens") is not None
+                    or kwargs.get("k_lens") is not None
+                ):
+                    return orig_pay_attention(qkv_list, *args, **kwargs)
+                q, k, v = qkv_list
+                qkv_list.clear()
+                out_dtype = q.dtype
+                q, k, v = [t if t.dtype == torch.float16 else t.to(torch.float16) for t in (q, k, v)]
+                return gemm_attention(q, k, v).to(out_dtype)
+
+            h3_transformer.pay_attention = _fast_pay_attention
+
+            try:
+                def _time_it(fn, reps=2):
+                    fn()
+                    torch.cuda.synchronize(dit_dev)
+                    t = time.time()
+                    for _ in range(reps):
+                        fn()
+                    torch.cuda.synchronize(dit_dev)
+                    return (time.time() - t) / reps
+
+                with torch.cuda.device(dit_dev):
+                    q, k, v = (torch.randn(1, 16384, 28, 128, device=dit_dev, dtype=torch.float16) for _ in range(3))
+                    sdpa_fn = lambda: orig_pay_attention([q, k, v], force_attention="sdpa")
+                    gemm_fn = lambda: gemm_attention(q, k, v)
+                    ref_t, got_t = sdpa_fn().float(), gemm_fn().float()
+                    err = ((got_t - ref_t).norm() / ref_t.norm()).item()
+                    t_sdpa, t_gemm = _time_it(sdpa_fn), _time_it(gemm_fn)
+                    del q, k, v, ref_t, got_t
+                    torch.cuda.empty_cache()
+                attention_mode["dit"] = "gemm" if t_gemm < 0.95 * t_sdpa and err < 1e-2 else "sdpa"
+                print(
+                    f"[Wan2GP] DiT attention: SDPA {t_sdpa * 1000:.0f} ms vs GEMM {t_gemm * 1000:.0f} ms -> {attention_mode['dit'].upper()}",
+                    flush=True,
+                )
+            except Exception as exc:
+                attention_mode["dit"] = "sdpa"
+                print(f"[Wan2GP] Attention benchmark falhou ({exc}); usando SDPA", flush=True)
+
+            vae_tile_group = {}
+            vae_tile_bytes = 100 * 2**20
+
+            def _tile_grouped(decoder):
+                full_forward = decoder.forward
+
+                def forward(hidden_states, *args, **kwargs):
+                    dev_idx = hidden_states.device.index if hidden_states.is_cuda else 0
+                    tiles = hidden_states.shape[0]
+                    while True:
+                        n = min(vae_tile_group.get(dev_idx, tiles), tiles)
+                        try:
+                            if n >= tiles:
+                                return full_forward(hidden_states, *args, **kwargs)
+                            return torch.cat([full_forward(hidden_states[i:i + n], *args, **kwargs) for i in range(0, tiles, n)])
+                        except torch.OutOfMemoryError:
+                            if n <= 1:
+                                raise
+                            vae_tile_group[dev_idx] = max(1, n // 2)
+                            with torch.cuda.device(hidden_states.device):
+                                torch.cuda.synchronize()
+                                gc.collect()
+                                torch.cuda.empty_cache()
+
+                decoder.forward = forward
+
+            _tile_grouped(pipeline.vae.decoder)
+
+            vae_b = None
+            if multi_gpu:
+                vae_file_arg = model_def.get("video_vae_file") or VIDEO_VAE_INT8_FILE
+                vae_b = h3_main._load_video_vae(vae_file_arg, False)
+                vae_b.encoder = vae_b.quant_conv = None
+                vae_b_parts = torch.nn.ModuleDict({"post_quant_conv": vae_b.post_quant_conv, "decoder": vae_b.decoder})
+                vae_b_slots = []
+                source_modules = dict(pipeline.video_decoder.named_modules())
+                for name, module in vae_b_parts.named_modules():
+                    for store in ("_parameters", "_buffers"):
+                        for skey, sval in getattr(module, store).items():
+                            if sval is not None:
+                                vae_b_slots.append((module, store, skey, source_modules[name]))
+
+                def _vae_b_attach(device):
+                    for module, store, skey, source in vae_b_slots:
+                        val = getattr(source, store)[skey].to(device, non_blocking=True)
+                        if store == "_parameters":
+                            val = torch.nn.Parameter(val, requires_grad=False)
+                        getattr(module, store)[skey] = val
+
+                def _vae_b_release():
+                    for module, store, skey, _ in vae_b_slots:
+                        getattr(module, store)[skey] = None
+
+                _vae_b_release()
+                _tile_grouped(vae_b.decoder)
+                gc.collect()
+
+                def _plan_tile_groups():
+                    resident = any(p.is_cuda for p in pipeline.video_decoder.parameters())
+                    for dev in devices:
+                        with torch.cuda.device(dev):
+                            torch.cuda.synchronize()
+                            torch.cuda.empty_cache()
+                        free = torch.cuda.mem_get_info(dev)[0]
+                        if dev == main_dev and not resident:
+                            free -= pinned_bytes.get("video decoder", 0)
+                        vae_tile_group[dev.index] = max(1, int((free - 512 * 2**20) // vae_tile_bytes))
+
+                orig_vae_decode = pipeline.vae._decode
+                parallel_vae_cfg = {"enabled": True, "verified": False}
+
+                def parallel_vae_decode(z):
+                    vae = pipeline.vae
+                    chunk_tokens, token_drop = vae.tokens_chunk_size, vae.config.token_drop
+                    ratio = vae.temporal_compression_ratio
+                    chunk_frames = chunk_tokens * ratio
+                    if z.shape[2] == 1:
+                        return orig_vae_decode(z)
+                    num_tokens = z.shape[2] + token_drop
+                    pad_tokens = (-num_tokens) % chunk_tokens
+                    num_chunks = (num_tokens + pad_tokens) // chunk_tokens - int(token_drop > 0)
+                    if num_chunks < 2 or not parallel_vae_cfg["enabled"]:
+                        return orig_vae_decode(z)
+                    if pad_tokens > 0:
+                        z = torch.cat([z, z[:, :, -1:].repeat(1, 1, pad_tokens, 1, 1)], dim=2)
+                    intra_tail = vae.config.clip_length % ratio
+                    tokens_before_pad = z.shape[2] - pad_tokens
+                    pad_frames = sum(
+                        intra_tail if intra_tail and (tokens_before_pad + i) % chunk_tokens == 0 else ratio
+                        for i in range(pad_tokens)
+                    )
+                    output_frames = num_chunks * (chunk_frames - vae.frame_pre_padding) + vae.frame_overlap - pad_frames
+
+                    vae_b.use_tiling = vae.use_tiling
+                    for attr in ("tile_sample_min_height", "tile_sample_min_width", "tile_sample_min_overlap_height", "tile_sample_min_overlap_width"):
+                        setattr(vae_b, attr, getattr(vae, attr))
+
+                    clips, check, errors = [None] * num_chunks, {}, []
+
+                    def decode_one(dev, model, idx):
+                        start = idx * chunk_tokens
+                        clip = model._decode_clip(z[:, :, start:start + chunk_tokens + vae.token_overlap].to(dev))
+                        return clip.to("cpu")
+
+                    def work(dev, model, indices):
+                        try:
+                            with torch.cuda.device(dev), torch.inference_mode():
+                                for idx in indices:
+                                    if pipeline._interrupt:
+                                        return
+                                    if idx < 0:
+                                        check["clip"] = decode_one(dev, model, 0)
+                                        continue
+                                    clips[idx] = decode_one(dev, model, idx)
+                        except BaseException as exc:
+                            errors.append(exc)
+
+                    with torch.cuda.device(dit_dev):
+                        torch.cuda.empty_cache()
+                        _vae_b_attach(dit_dev)
+                    _plan_tile_groups()
+                    gpu0_clips = list(range(1, num_chunks, 2))
+                    if not parallel_vae_cfg["verified"]:
+                        gpu0_clips = [-1] + gpu0_clips
+                    try:
+                        helper = threading.Thread(target=work, args=(dit_dev, vae_b, gpu0_clips))
+                        helper.start()
+                        work(main_dev, vae, list(range(0, num_chunks, 2)))
+                        helper.join()
+                    finally:
+                        try:
+                            for dev in devices:
+                                torch.cuda.synchronize(dev)
+                        except Exception as exc:
+                            errors.append(exc)
+                        _vae_b_release()
+                        if not errors:
+                            with torch.cuda.device(dit_dev):
+                                torch.cuda.empty_cache()
+                    if errors:
+                        raise errors[0]
+                    if pipeline._interrupt:
+                        from models.minimax_h3.interrupt import GenerationInterrupted
+                        raise GenerationInterrupted
+                    if not parallel_vae_cfg["verified"] and "clip" in check:
+                        a_t, b_t = check["clip"].float(), clips[0].float()
+                        mismatch = ((a_t - b_t).norm() / b_t.norm().clamp_min(1e-6)).item()
+                        parallel_vae_cfg["verified"] = True
+                        if mismatch > 1e-2:
+                            parallel_vae_cfg["enabled"] = False
+                            with torch.cuda.device(main_dev), torch.inference_mode():
+                                for idx in range(1, num_chunks, 2):
+                                    clips[idx] = decode_one(main_dev, vae, idx)
+
+                    decoded, write_position, overlap = None, 0, None
+                    for idx in range(num_chunks):
+                        clip = clips[idx].float()
+                        clips[idx] = None
+                        for j in range(int(token_drop > 0) + 1):
+                            chunk = clip[:, :, j * chunk_frames:(j + 1) * chunk_frames][:, :, vae.frame_pre_padding:]
+                            if j == 0:
+                                if overlap is not None:
+                                    chunk = vae._blend(overlap, chunk, vae.frame_overlap, dim=-3)
+                                copy_frames = min(chunk.shape[2], output_frames - write_position)
+                                if copy_frames > 0:
+                                    chunk = vae._prepare_decoded_chunk(chunk[:, :, :copy_frames])
+                                    if decoded is None:
+                                        decoded = torch.empty(*chunk.shape[:2], output_frames, *chunk.shape[3:], dtype=torch.float16)
+                                    decoded[:, :, write_position:write_position + copy_frames].copy_(chunk)
+                                    write_position += copy_frames
+                            else:
+                                overlap = chunk.contiguous()
+                    if overlap is not None and write_position < output_frames:
+                        copy_frames = min(overlap.shape[2], output_frames - write_position)
+                        chunk = vae._prepare_decoded_chunk(overlap[:, :, :copy_frames])
+                        decoded[:, :, write_position:write_position + copy_frames].copy_(chunk)
+                        write_position += copy_frames
+                    if write_position != output_frames:
+                        raise RuntimeError(f"MiniMax H3 VAE decodificou {write_position} frames, esperado {output_frames}.")
+                    return decoded
+
+                pipeline.vae._decode = parallel_vae_decode
+
+            self._drop_file_cache(str(self.models_dir))
+
+            self._rt = {
+                "pipeline": pipeline,
+                "h3_pipeline": h3_pipeline,
+                "aux_offload": aux_offload,
+                "lora_runtime": lora_runtime,
+                "devices": devices,
+                "dit_dev": dit_dev,
+                "main_dev": main_dev,
+                "tp_cache": tp_cache,
+                "long_video": long_video,
+                "host_registered": host_registered,
+                "vae_b": vae_b,
+            }
+            self._loaded_key = key
+            print(f"[Wan2GP] Motor pronto ({int8_label}, GPUs={n_gpus})", flush=True)
+
+    @staticmethod
+    def _build_h3_prompt(raw_prompt: str, duration_s: float, has_start: bool, has_end: bool, n_refs: int, has_voice: bool, triggers: list[str]) -> str:
+        scene = (raw_prompt or "").strip()
+        extra = [t.strip() for t in triggers if t and t.strip().lower() not in scene.lower()]
+        if _STRUCTURED_H3_RE.search(scene):
+            return (" ".join(extra) + "\n" + scene).strip() if extra else scene
+        trigger = "".join(t + (" " if t[-1] in ".,;:" else ", ") for t in extra)
+        secs = f"{duration_s:.1f}".rstrip("0").rstrip(".")
+        anchors = []
+        pictures = 0
+        if has_start:
+            pictures += 1
+            anchors.append(f"For the target video, at 0.00 seconds into the target video, <Picture {pictures}> (from [Shot 1]) is fully referenced.")
+        if has_end:
+            pictures += 1
+            anchors.append(f"For the target video, at {duration_s:.2f} seconds into the target video, <Picture {pictures}> (from [Shot 1]) is fully referenced.")
+        if not n_refs:
+            lead = "Continue directly from <Picture 1>, preserving its subject, composition and lighting. " if has_start else ""
+            body = (
+                f"integrated_multimodal_description: [Shot 1] {trigger}A {secs}-second cinematic single take. {lead}{scene}\n"
+                "overall_soundscape: Natural ambient sound that matches the scene and the visible action.\n"
+                "non_diegetic_music: N/A"
+            )
+            return "\n".join(anchors + [body])
+        subjects, retention = [], []
+        for i in range(n_refs):
+            picture = pictures + i + 1
+            subjects.append(
+                f"<Subject {i + 1}> is the subject in <Picture {picture}>, preserving their exact identity, appearance, proportions, clothing and distinctive details."
+            )
+            retention.append(
+                f"<Subject {i + 1}> (appears in [Shot 1]): fully_preserved - identity and appearance are retained; the setting, action, camera and lighting are new."
+            )
+        if has_voice:
+            retention.append("<Audio 1>: reference - the voice timbre and delivery of <Subject 1> follow <Audio 1>.")
+        task = "[reference generation + audio reference]" if has_voice else "[reference generation]"
+        return "\n".join(anchors + [
+            "subject_definitions:", *subjects,
+            "summary:", f"{task} {scene}",
+            "retention_analysis:", *retention,
+            "detailed_description:",
+            f"{trigger}The target video is a {secs}-second cinematic single take. [Shot 1] {scene} Identities, motion and lighting remain stable and physically coherent.",
+            "overall_soundscape: Natural ambient sound that matches the scene and the visible action.",
+            "non_diegetic_music: N/A",
+        ])
+
+    def _audio_to_wav(self, path: str) -> tuple[str, float]:
+        import soundfile as sf
+
+        self.input_dir.mkdir(parents=True, exist_ok=True)
+        out = str(self.input_dir / f"voice_{int(time.time() * 1000)}.wav")
+        subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-i", path, "-ac", "2", "-ar", "32000", out], check=True)
+        return out, sf.info(out).duration
+
+    @staticmethod
+    def _save_mp4_ram(video, audio, sample_rate, out_path: Path, fps: int = FPS):
+        import numpy as np
+        import soundfile as sf
+        import torch
+
+        _, t, h, w = video.shape
+        wav = str(out_path)[:-4] + ".wav"
+        cmd = ["ffmpeg", "-y", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{w}x{h}", "-r", str(fps), "-i", "-"]
+        if audio is not None:
+            sf.write(wav, np.asarray(audio, dtype=np.float32), int(sample_rate or 32000))
+            cmd += ["-i", wav, "-c:a", "aac", "-b:a", "192k"]
+        cmd += ["-c:v", "libx264", "-preset", "veryfast", "-crf", "17", "-pix_fmt", "yuv420p", "-movflags", "+faststart", "-shortest", str(out_path)]
+        proc = subprocess.Popen(cmd, stdin=subprocess.PIPE)
+        try:
+            for start in range(0, t, 16):
+                frames = video[:, start:start + 16].to(torch.float32, copy=True).clamp_(-1, 1).add_(1).mul_(127.5).round_()
+                proc.stdin.write(frames.to(torch.uint8).permute(1, 2, 3, 0).contiguous().numpy().tobytes())
+            proc.stdin.close()
+        except BrokenPipeError:
+            pass
+        if proc.wait() != 0:
+            raise RuntimeError(f"ffmpeg falhou com código {proc.returncode}")
+        if os.path.exists(wav):
+            os.remove(wav)
+
+    def run(self, job, out_dir: Path, progress):
+        import torch
+        from PIL import Image
+
+        p = job["params"]
+        mode = p["mode"]
+        if mode == "image":
+            raise RuntimeError("Este motor Wan2GP executa apenas geração de vídeo+áudio (t2va, fl2va, ref2va).")
+
+        model_id, ckpt_path = self._resolve_model_path(p.get("model"))
+        model_type = self._model_type_for(model_id, mode)
+        if mode == "ref2va" and model_type != "minimax_h3_ref2va_pruned":
+            raise ValueError("Referências exige um checkpoint ref2va (ex.: minimax_h3_ref2va_pruned ou H3_CUSTOM_BASE=ref2va).")
+        if mode != "ref2va" and model_type == "minimax_h3_ref2va_pruned":
+            raise ValueError("Este checkpoint é ref2va; escolha um checkpoint fl2va/hybrid ou use o modo Referências.")
+
+        self._ensure_loaded(ckpt_path, model_type, progress)
+        rt = self._rt
+        pipeline = rt["pipeline"]
+        h3_pipeline = rt["h3_pipeline"]
+        aux_offload = rt["aux_offload"]
+        lora_runtime = rt["lora_runtime"]
+        devices = rt["devices"]
+        main_dev = rt["main_dev"]
+        tp_cache = rt["tp_cache"]
+        long_video = rt["long_video"]
+
+        seed = pick_seed(p.get("seed"))
+        p["seed_used"] = seed
+        p["model"] = model_id
+        p["guidance"] = 1.0
+
+        sampler = p.get("sampler") or ("res_multistep" if model_type == "minimax_h3_ref2va_pruned" else "euler")
+        if sampler == "h3-euler":
+            sampler = "euler"
+        p["sampler"] = sampler
+
+        frames = snap_frames(p.get("seconds") or 5)
+        p["frames"] = frames
+
+        steps = int(p.get("steps") or self.default_steps or (8 if ("turbo" in model_id.lower() or "8step" in model_id.lower() or "v18" in model_id.lower()) else 4))
+        p["steps"] = steps
+
+        shift = float(p.get("video_shift") if p.get("video_shift") is not None else 12.0)
+        p["video_shift"] = shift
+
+        files = job["files"]
+        start_img = Image.open(files["image"]).convert("RGB") if files.get("image") else None
+        end_img = Image.open(files["last_image"]).convert("RGB") if files.get("last_image") else None
+        if mode == "fl2va" and start_img is None and end_img is None:
+            raise RuntimeError("Envie ao menos o quadro inicial (Start Frame).")
+
+        ref_imgs = []
+        voice_path = None
+        if mode == "ref2va":
+            for r in files.get("refs", []):
+                if r["kind"] == "image":
+                    ref_imgs.append(Image.open(r["path"]).convert("RGB"))
+                elif r["kind"] == "audio" and voice_path is None:
+                    voice_path, voice_len = self._audio_to_wav(r["path"])
+                    if voice_len < 2.0:
+                        raise ValueError(f"A referência de voz precisa ter pelo menos 2 segundos (recebido {voice_len:.1f}s).")
+            if not ref_imgs:
+                raise RuntimeError("Envie ao menos uma imagem de referência no modo ref2va.")
+
+        ref_pic = start_img or end_img or (ref_imgs[0] if ref_imgs else None)
+        if p.get("width") and p.get("height"):
+            w, h = snap32(p["width"]), snap32(p["height"])
+        else:
+            area = 832 * 480
+            ratio = (ref_pic.width / ref_pic.height) if ref_pic is not None else (16.0 / 9.0)
+            w = max(256, round(math.sqrt(area * ratio) / 32) * 32)
+            h = max(256, round(area / w / 32) * 32)
+        p["width"], p["height"] = w, h
+
+        progress(0.14, "aplicando LoRAs…")
+        selections = {}
+        triggers = []
+        user_loras = p.get("loras") or []
+        user_has_turbo = any(
+            float(item.get("scale", 1.0)) != 0.0
+            and any(tag in str(item.get("source", "")).lower() for tag in ("turbo", "lightx2v", "pdmd", "dmad"))
+            for item in user_loras
+        )
+        if self.turbo_lora and not self._is_turbo_ckpt(model_id) and not user_has_turbo:
+            turbo_path = self.lora_dir / self.turbo_lora
+            if not turbo_path.is_file():
+                turbo_path = Path(self._fetch_lora(self.turbo_lora))
+            if turbo_path.is_file():
+                selections["turbo_distill"] = (str(turbo_path), 1.0)
+        if self._is_turbo_ckpt(model_id) and user_has_turbo:
+            print("[Wan2GP] AVISO: LoRA Turbo/LightX2V empilhado sobre checkpoint já Turbo pode degradar vídeo e áudio.", flush=True)
+
+        for idx, item in enumerate(user_loras):
+            scale = float(item.get("scale", 1.0))
+            src = str(item.get("source", "")).strip()
+            if not src or scale == 0.0:
+                continue
+            path = self._fetch_lora(src)
+            selections[f"user_{idx}:{Path(path).name}"] = (path, scale)
+            if src in _W2G_LORA_CATALOG and _W2G_LORA_CATALOG[src]["trigger"]:
+                triggers.append(_W2G_LORA_CATALOG[src]["trigger"])
+
+        try:
+            with torch.cuda.device(main_dev):
+                lora_runtime.apply(selections)
+
+                images_in_prompt = int(start_img is not None) + int(end_img is not None) + len(ref_imgs)
+                per_frame = (h // 32) * (w // 32)
+                video_rows = h3_pipeline.video_latent_frames(frames) * per_frame
+                audio_rows = round(frames / 24.0 * 40.0) * 2
+                text_rows = 1200 + images_in_prompt * per_frame
+                rows = video_rows + audio_rows + images_in_prompt * per_frame + text_rows
+
+                aux_offload.unload_all()
+                gc.collect()
+                frees = []
+                for dev in devices:
+                    with torch.cuda.device(dev):
+                        torch.cuda.empty_cache()
+                    frees.append(torch.cuda.mem_get_info(dev)[0])
+
+                def _needed(lv=False):
+                    return rows * (48 if lv else 110) * 1024 + 700 * 1024**2
+
+                long_video["on"] = _needed(False) > min(frees)
+                if _needed(long_video["on"]) > min(frees):
+                    raise torch.OutOfMemoryError(
+                        f"{w}×{h} por {frames} frames exige ~{_needed(True) / 1024**3:.1f} GB livres por GPU, "
+                        f"mas só há {min(frees) / 1024**3:.1f} GB livres."
+                    )
+
+                final_prompt = self._build_h3_prompt(
+                    p["prompt"],
+                    frames / 24.0,
+                    start_img is not None,
+                    end_img is not None,
+                    len(ref_imgs),
+                    voice_path is not None,
+                    triggers,
+                )
+
+                phase = {"name": "prep", "step_t": time.time(), "total": steps}
+
+                def callback(step, latent=None, is_start=False, override_num_inference_steps=None, progress_unit=None, progress_title=None, **kwargs):
+                    now = time.time()
+                    if progress_unit == "layers":
+                        total = override_num_inference_steps or 50
+                        progress(0.16 + 0.12 * min(1.0, (step + 1) / total), f"codificando prompt ({max(0, step + 1)}/{total})…")
+                        return
+                    if progress_unit == "tiles":
+                        total = override_num_inference_steps or 1
+                        decoding = "Decod" in (progress_title or "")
+                        base_f = 0.85 if decoding else 0.28
+                        span_f = 0.11 if decoding else 0.04
+                        msg = "decodificando VAE" if decoding else "codificando imagem"
+                        progress(base_f + span_f * min(1.0, (step + 1) / total), f"{msg} ({max(0, step + 1)}/{total})…")
+                        return
+                    if is_start:
+                        phase.update(name="denoise", step_t=now, total=override_num_inference_steps or steps)
+                        progress(0.32, f"gerando vídeo + áudio (passo 0/{phase['total']})…")
+                        return
+                    total = phase.get("total", steps)
+                    dt = now - phase["step_t"]
+                    phase["step_t"] = now
+                    done = step + 1
+                    progress(0.32 + 0.52 * min(1.0, done / max(1, total)), f"passo {done}/{total} ({dt:.1f}s/it)…")
+
+                gen_kwargs = dict(
+                    input_prompt=final_prompt,
+                    frame_num=frames,
+                    height=h,
+                    width=w,
+                    sampling_steps=int(steps),
+                    seed=int(seed),
+                    shift=float(shift),
+                    sample_solver=sampler,
+                    fps=FPS,
+                    guide_phases=1,
+                    callback=callback,
+                    image_refs_relative_size=100,
+                    video_prompt_type="I" if ref_imgs else "",
+                    audio_prompt_type="",
+                )
+                if start_img is not None:
+                    gen_kwargs["image_start"] = h3_pipeline._pil_to_video(start_img)
+                if end_img is not None:
+                    gen_kwargs["image_end"] = h3_pipeline._pil_to_video(end_img)
+                if ref_imgs:
+                    gen_kwargs["input_ref_images"] = ref_imgs
+                if voice_path:
+                    gen_kwargs.update(audio_guide=voice_path, audio_prompt_type="A")
+
+                print(
+                    f"[Wan2GP] {mode} | {w}x{h} | {frames} frames | {steps} steps {sampler} | shift={shift} | seed={seed} | long_video={long_video['on']}",
+                    flush=True,
+                )
+                pipeline._interrupt = False
+                with torch.inference_mode():
+                    result = pipeline.generate(**gen_kwargs)
+                if result is None:
+                    raise RuntimeError("Geração interrompida.")
+
+                progress(0.96, "salvando MP4…")
+                out_dir.mkdir(parents=True, exist_ok=True)
+                name = f"{job['id']}.mp4"
+                self._save_mp4_ram(result["x"], result.get("audio"), result.get("audio_sampling_rate", 32000), out_dir / name, fps=FPS)
+                self._drop_file_cache(str(self.lora_dir))
+                return {"file": name, "kind": "video"}
+        finally:
+            if voice_path and os.path.exists(voice_path):
+                try:
+                    os.remove(voice_path)
+                except OSError:
+                    pass
+            for k in tp_cache:
+                tp_cache[k] = None
+            gc.collect()
+            for dev in devices:
+                with torch.cuda.device(dev):
+                    torch.cuda.empty_cache()
+
+
 def make_engine():
     want = os.environ.get("H3_ENGINE", "auto").lower()
     if want == "demo":
         return DemoEngine()
+    w2g_dir = _discover_wan2gp_dir()
+    if w2g_dir:
+        try:
+            import torch
+
+            if want == "h3" or torch.cuda.is_available():
+                return Wan2GPH3Engine(w2g_dir)
+        except Exception:
+            if want == "h3":
+                return Wan2GPH3Engine(w2g_dir)
     if want == "h3":
         return H3Engine()
     try:

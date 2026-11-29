@@ -99,6 +99,7 @@ export function StudioView({
   const [guidance, setGuidance] = useState("");
   const [loras, setLoras] = useState<LoraOption[]>([]);
   const [model, setModel] = useState("");
+  const [sampler, setSampler] = useState("");
   const [samples, setSamples] = useState(1);
   const [videoShift, setVideoShift] = useState("");
   const [audioShift, setAudioShift] = useState("");
@@ -351,7 +352,7 @@ export function StudioView({
       ...(catalog ? { samples } : {}),
       ...(h3Video ? {
         model: selectedModel?.id ?? null,
-        sampler: catalog?.samplers[0] ?? "h3-euler",
+        sampler: sampler || catalog?.samplers[0] || "euler",
         video_shift: videoShift.trim() ? Number(videoShift) : null,
         audio_shift: audioShift.trim() ? Number(audioShift) : null,
         loras: loras.filter((item) => item.source.trim()).map((item) => ({ ...item, source: item.source.trim() })),
@@ -409,6 +410,7 @@ export function StudioView({
     );
     setLoras(entry.params.loras ?? (entry.params.lora ? [{ source: entry.params.lora, scale: entry.params.lora_scale ?? 1 }] : []));
     setModel(entry.params.model ?? "");
+    setSampler(entry.params.sampler ?? "");
     setSamples(entry.params.samples ?? 1);
     setVideoShift(String(entry.params.video_shift ?? ""));
     setAudioShift(String(entry.params.audio_shift ?? ""));
@@ -1021,7 +1023,7 @@ export function StudioView({
             <input
               id="h3-duration"
               type="range"
-              min={5}
+              min={3}
               max={15}
               step={1}
               value={seconds}
@@ -1059,7 +1061,7 @@ export function StudioView({
 
           {resPreset === "draft" && mode !== "image" && (
             <p className="mt-1.5 text-[11px] leading-relaxed text-neutral-500 dark:text-[#8E96A4]">
-              Rascunho 480×288 é mais rápido na T4, mas reduz detalhes e clareza da fala; para melhor fidelidade, use 768×448 ou superior.
+              Rascunho 480×288 é mais rápido na T4, mas reduz detalhes e clareza da fala; para melhor fidelidade, use 640×352 (360p) ou 832×480 (480p).
             </p>
           )}
 
@@ -1188,13 +1190,28 @@ export function StudioView({
                       {compatibleModels.map((item) => <option key={item.id} value={item.id}>{item.id}</option>)}
                     </select>
                   </label>
-                  <div className="rounded-md bg-neutral-100 dark:bg-[#101218] px-2.5 py-2 text-xs text-neutral-600 dark:text-[#B2BBCB]">
-                    Sampler: <strong>Euler (MiniMax-H3)</strong>. O vídeo H3 usa CFG fixo: não há um passo de guidance separado.
-                  </div>
+                  <label className={fieldLabel}>
+                    Sampler
+                    <select
+                      className={`${advancedInput} mt-1.5`}
+                      value={sampler || catalog.samplers[0] || "euler"}
+                      onChange={(event) => setSampler(event.target.value)}
+                    >
+                      {(catalog.samplers.length ? catalog.samplers : ["euler", "res_multistep"]).map((s) => (
+                        <option key={s} value={s}>
+                          {s === "euler"
+                            ? "euler (padrão FL2V / PDMD / DMAD)"
+                            : s === "res_multistep"
+                              ? "res_multistep (áudio mais nítido / Ref2VA)"
+                              : s}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
                   <div className="grid grid-cols-2 gap-2.5">
                     <label className={fieldLabel}>
                       Shift de vídeo
-                      <input className={`${advancedInput} mt-1.5`} type="number" min="0.1" max="100" step="0.1" placeholder="Padrão do modelo"
+                      <input className={`${advancedInput} mt-1.5`} type="number" min="0.1" max="100" step="0.1" placeholder="12.0"
                         value={videoShift} onChange={(event) => setVideoShift(event.target.value)} />
                     </label>
                     <label className={fieldLabel}>
@@ -1226,7 +1243,7 @@ export function StudioView({
                     className="self-start text-xs font-semibold text-blue-700 dark:text-blue-300 hover:underline disabled:opacity-50 cursor-pointer">
                     + Adicionar LoRA
                   </button>
-                  <p className="break-words text-xs text-neutral-500 dark:text-[#949BA8]">Use um LoRA do catálogo ou informe <code>autor/repo::arquivo.safetensors</code> do Hugging Face.</p>
+                  <p className="break-words text-xs text-neutral-500 dark:text-[#949BA8]">Use um LoRA do catálogo, informe <code>autor/repo::arquivo.safetensors</code> ou cole uma URL .safetensors do Hugging Face.</p>
                 </section>
               )}
             </div>

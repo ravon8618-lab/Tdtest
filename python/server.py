@@ -30,14 +30,14 @@ CORS_ORIGIN = os.environ.get("H3_CORS_ORIGIN", "*")
 ROOT = Path(__file__).resolve().parent
 REPO_ROOT = ROOT.parent
 DIST = REPO_ROOT / "dist"
-OUT = ROOT / "outputs"
-UP = ROOT / "uploads"
+OUT = Path(os.environ.get("H3_OUTPUT_DIR") or (ROOT / "outputs")).resolve()
+UP = Path(os.environ.get("H3_INPUT_DIR") or (ROOT / "uploads")).resolve()
 STATIC = ROOT / "static"
 HISTORY = OUT / "history.json"
 MAX_BODY = 1024 * 1024 * 1024  # 1 GB
 
-OUT.mkdir(exist_ok=True)
-UP.mkdir(exist_ok=True)
+OUT.mkdir(parents=True, exist_ok=True)
+UP.mkdir(parents=True, exist_ok=True)
 
 ENGINE = engine_mod.make_engine()
 JOBS: dict[str, dict] = {}
@@ -138,7 +138,7 @@ def generation_options(data, mode):
     guidance = number(data, "guidance", 0, 30)
     if ENGINE.name == "h3" and mode != "image" and guidance not in (None, 1):
         raise ValueError("O vídeo H3 é destilado e usa CFG fixo em 1.")
-    if data.get("sampler") not in (None, "h3-euler"):
+    if data.get("sampler") not in (None, "euler", "res_multistep", "h3-euler"):
         raise ValueError("Sampler incompatível com H3.")
     loras = data.get("loras", [])
     if not loras and data.get("lora"):
@@ -147,7 +147,7 @@ def generation_options(data, mode):
         raise ValueError("Use até quatro LoRAs por geração.")
     validated_loras = []
     for lora in loras:
-        if not isinstance(lora, dict) or not isinstance(lora.get("source"), str) or not 1 <= len(lora["source"]) <= 256:
+        if not isinstance(lora, dict) or not isinstance(lora.get("source"), str) or not 1 <= len(lora["source"]) <= 512:
             raise ValueError("Informe um arquivo LoRA válido.")
         validated_loras.append({"source": lora["source"].strip(), "scale": number(lora, "scale", 0, 2, default=1)})
     if validated_loras and (ENGINE.name != "h3" or mode == "image"):
@@ -312,7 +312,7 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/python-kit":
             spec = [
                 ("server.py", ROOT / "server.py", "Servidor Local / Ponte H3", "Servidor HTTP puro com fila, histórico, CORS e autenticação."),
-                ("engine.py", ROOT / "engine.py", "Motor MiniMax-H3 (Diffusers)", "Motor com suporte a t2va, fl2va, ref2va e MiniMax-H3-Image."),
+                ("engine.py", ROOT / "engine.py", "Motor MiniMax-H3 (Wan2GP Tensor-Parallel)", "Motor INT8 ConvRot + Qwen3-VL GGUF com Tensor Parallel para t2va, fl2va e ref2va."),
                 ("requirements.txt", ROOT / "requirements.txt", "Dependências Python", "Bibliotecas necessárias na máquina com GPU."),
                 ("README.md", REPO_ROOT / "README.md", "Guia do Repositório", "Instruções para GitHub e Kaggle."),
             ]
@@ -391,7 +391,7 @@ class Handler(BaseHTTPRequestHandler):
             params = {
                 "mode": mode,
                 "prompt": prompt,
-                "seconds": number(data, "seconds", 5, 15),
+                "seconds": number(data, "seconds", 3, 15),
                 "width": number(data, "width", 64, 2048, integer=True),
                 "height": number(data, "height", 64, 2048, integer=True),
                 **options,
