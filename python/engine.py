@@ -17,6 +17,8 @@ from contextlib import contextmanager
 from copy import deepcopy
 from pathlib import Path
 
+os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+
 FPS = 24
 _HADAMARD_CACHE: dict[tuple[int, str, str], object] = {}
 
@@ -59,6 +61,20 @@ def use_low_ram_mode() -> bool:
     return system_ram_gb() < 55.0
 
 
+def _supports_bf16() -> bool:
+    import torch
+
+    if not torch.cuda.is_available():
+        return False
+    major, _ = torch.cuda.get_device_capability(0)
+    if major >= 8:
+        return True
+    try:
+        return bool(torch.cuda.is_bf16_supported(including_emulation=True))
+    except TypeError:
+        return bool(getattr(torch.cuda, "is_bf16_supported", lambda: False)())
+
+
 def pick_dtype():
     import torch
 
@@ -69,15 +85,7 @@ def pick_dtype():
         return torch.float16
     if torch.cuda.is_available():
         major, _ = torch.cuda.get_device_capability(0)
-        if major >= 8:
-            return torch.bfloat16
-        try:
-            if torch.cuda.is_bf16_supported(including_emulation=True):
-                return torch.bfloat16
-        except TypeError:
-            if getattr(torch.cuda, "is_bf16_supported", lambda: False)():
-                return torch.bfloat16
-        return torch.float16
+        return torch.bfloat16 if major >= 8 else torch.float16
     return torch.float32
 
 
@@ -1560,10 +1568,11 @@ class H3Engine:
 
         state = self._populate_state(pipe, kwargs)
 
-        # 1. Prepara prompt / referências e codifica texto (Qwen3-VL-32B)
-        print("[H3Engine] Estágio 1/4: Text Encoder", flush=True)
+        # 1. Prepara prompt / referências e codifica texto (Qwen3-VL-32B em bf16 para evitar overflow em fp16)
+        te_dtype = torch.bfloat16 if (dtype == torch.float16 and _supports_bf16()) else dtype
+        print(f"[H3Engine] Estágio 1/4: Text Encoder ({te_dtype})", flush=True)
         progress(0.03, "carregando codificador Qwen3-VL…")
-        self._load_text_encoder(pipe, dtype)
+        self._load_text_encoder(pipe, te_dtype)
         if not (self.text_repo or self.text_file) and torch.cuda.is_available():
             from diffusers.hooks import apply_group_offloading
 
@@ -1587,6 +1596,22 @@ class H3Engine:
                     f"min={tf.min().item():.3g} max={tf.max().item():.3g} finite={torch.isfinite(tf).all().item()}",
                     flush=True,
                 )
+        if te_dtype != dtype:
+            def _cast_to_dtype(obj):
+                if isinstance(obj, torch.Tensor) and obj.is_floating_point() and obj.dtype != dtype:
+                    return (obj.clamp(-65500.0, 65500.0) if dtype == torch.float16 else obj).to(dtype)
+                if isinstance(obj, tuple):
+                    return tuple(_cast_to_dtype(x) for x in obj)
+                if isinstance(obj, list):
+                    return [_cast_to_dtype(x) for x in obj]
+                if isinstance(obj, dict):
+                    return {key: _cast_to_dtype(val) for key, val in obj.items()}
+                return obj
+
+            if hasattr(state, "values") and isinstance(state.values, dict):
+                state.values.update(_cast_to_dtype(state.values))
+            if hasattr(state, "intermediates") and isinstance(state.intermediates, dict):
+                state.intermediates.update(_cast_to_dtype(state.intermediates))
 
         pipe.update_components(text_encoder=None)
         self._free_gpu()
