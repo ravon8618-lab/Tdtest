@@ -1,0 +1,8 @@
+{
+  "name": "H3 Studio",
+  "description": "Interface independente e tranquila para geração de imagens e vídeos com MiniMax-H3, sem nós ou ComfyUI.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

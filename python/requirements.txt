@@ -1,0 +1,14 @@
+# O servidor base usa apenas a biblioteca padrão do Python 3.10+.
+# Para rodar o motor real do MiniMax-H3 / 10Eros-Max com GPU:
+torch
+diffusers==0.40.0
+transformers
+accelerate
+sentencepiece
+safetensors
+torchao
+bitsandbytes
+Pillow
+av
+huggingface_hub
+# ffmpeg e aria2 precisam estar instalados no sistema operacional.
