@@ -34,6 +34,7 @@ OUT = Path(os.environ.get("H3_OUTPUT_DIR") or (ROOT / "outputs")).resolve()
 UP = Path(os.environ.get("H3_INPUT_DIR") or (ROOT / "uploads")).resolve()
 STATIC = ROOT / "static"
 HISTORY = OUT / "history.json"
+PREFS = OUT / "preferences.json"
 MAX_BODY = 1024 * 1024 * 1024  # 1 GB
 
 OUT.mkdir(parents=True, exist_ok=True)
@@ -57,6 +58,21 @@ HIST = load_history()
 
 def save_history():
     HISTORY.write_text(json.dumps(HIST, ensure_ascii=False, indent=1), "utf-8")
+
+
+def load_preferences():
+    try:
+        data = json.loads(PREFS.read_text("utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+PREFS_DATA = load_preferences()
+
+
+def save_preferences():
+    PREFS.write_text(json.dumps(PREFS_DATA, ensure_ascii=False, indent=1), "utf-8")
 
 
 def save_upload(data_url: str, name: str, job_id: str) -> str:
@@ -195,7 +211,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def _cors_headers(self):
         self.send_header("Access-Control-Allow-Origin", CORS_ORIGIN)
-        self.send_header("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
         self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization")
 
     def do_OPTIONS(self):
@@ -350,6 +366,9 @@ class Handler(BaseHTTPRequestHandler):
                         media += f"?expires={expires}&signature={media_signature(media, expires)}"
                     entries.append({**entry, "mediaPath": media})
             return self._json(entries)
+        if path == "/api/preferences":
+            with LOCK:
+                return self._json(dict(PREFS_DATA))
         if path == "/api/jobs":
             return self._json(public_jobs())
         m = re.match(r"/api/jobs/([a-f0-9]+)$", path)
@@ -433,6 +452,27 @@ class Handler(BaseHTTPRequestHandler):
             self._json({"id": jid, "ids": ids})
         except Exception as e:  # noqa: BLE001
             traceback.print_exc()
+            self._json({"error": f"{type(e).__name__}: {e}"}, 400)
+
+    def do_PUT(self):
+        if not self._auth():
+            return
+        if urlparse(self.path).path != "/api/preferences":
+            return self._json({"error": "rota inexistente"}, 404)
+        try:
+            n = int(self.headers.get("Content-Length") or 0)
+            if n <= 0 or n > 262144:
+                return self._json({"error": "preferências inválidas"}, 400)
+            data = json.loads(self.rfile.read(n))
+            if not isinstance(data, dict):
+                return self._json({"error": "formato inválido"}, 400)
+            with LOCK:
+                for key in ("appearance", "draft"):
+                    if key in data and isinstance(data[key], dict):
+                        PREFS_DATA[key] = data[key]
+                save_preferences()
+                return self._json(dict(PREFS_DATA))
+        except Exception as e:  # noqa: BLE001
             self._json({"error": f"{type(e).__name__}: {e}"}, 400)
 
     def do_DELETE(self):

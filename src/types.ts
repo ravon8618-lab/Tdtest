@@ -119,6 +119,7 @@ export interface PresetConfig {
   audioShift: string;
   useEndFrame: boolean;
   loras: LoraOption[];
+  updatedAt?: number;
 }
 
 export type SurfaceStyle = "solid" | "glass" | "glossy";
@@ -153,4 +154,5 @@ export interface AppearanceSettings {
   palette: ThemePalette;
   screenZoom: number;
   fontZoom: number;
+  updatedAt?: number;
 }

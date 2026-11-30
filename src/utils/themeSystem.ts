@@ -195,46 +195,63 @@ export function isHexLight(hex: string): boolean {
   return luminance > 0.56;
 }
 
+export function hasSavedLocalAppearance(): boolean {
+  try {
+    return Boolean(localStorage.getItem(APPEARANCE_STORAGE_KEY));
+  } catch {
+    return false;
+  }
+}
+
+export function sanitizeAppearanceSettings(raw: unknown): AppearanceSettings | null {
+  if (!raw || typeof raw !== "object") return null;
+  const parsed = raw as Partial<AppearanceSettings>;
+  const basePreset = THEME_PRESETS.find((p) => p.id === parsed.presetId) ?? THEME_PRESETS[0];
+  const palette: ThemePalette = {
+    bg: normalizeHex(parsed.palette?.bg ?? "", basePreset.palette.bg),
+    surface: normalizeHex(parsed.palette?.surface ?? "", basePreset.palette.surface),
+    surfaceAlt: normalizeHex(parsed.palette?.surfaceAlt ?? "", basePreset.palette.surfaceAlt),
+    headerBg: normalizeHex(parsed.palette?.headerBg ?? "", basePreset.palette.headerBg),
+    border: normalizeHex(parsed.palette?.border ?? "", basePreset.palette.border),
+    text: normalizeHex(parsed.palette?.text ?? "", basePreset.palette.text),
+    textMuted: normalizeHex(parsed.palette?.textMuted ?? "", basePreset.palette.textMuted),
+    accent: normalizeHex(parsed.palette?.accent ?? "", basePreset.palette.accent),
+    accentText: normalizeHex(parsed.palette?.accentText ?? "", basePreset.palette.accentText),
+    progressTrack: normalizeHex(parsed.palette?.progressTrack ?? "", basePreset.palette.progressTrack),
+    progressFill: normalizeHex(parsed.palette?.progressFill ?? "", basePreset.palette.progressFill),
+  };
+  const surfaceStyle: SurfaceStyle =
+    parsed.surfaceStyle === "glass" || parsed.surfaceStyle === "glossy" || parsed.surfaceStyle === "solid"
+      ? parsed.surfaceStyle
+      : basePreset.surfaceStyle;
+  const screenZoom =
+    typeof parsed.screenZoom === "number" && Number.isFinite(parsed.screenZoom)
+      ? Math.max(70, Math.min(130, Math.round(parsed.screenZoom)))
+      : 100;
+  const fontZoom =
+    typeof parsed.fontZoom === "number" && Number.isFinite(parsed.fontZoom)
+      ? Math.max(75, Math.min(140, Math.round(parsed.fontZoom)))
+      : 100;
+  const isDark = typeof parsed.isDark === "boolean" ? parsed.isDark : !isHexLight(palette.bg);
+  return {
+    presetId: typeof parsed.presetId === "string" ? parsed.presetId : basePreset.id,
+    isDark,
+    surfaceStyle,
+    palette,
+    screenZoom,
+    fontZoom,
+    ...(typeof parsed.updatedAt === "number" && Number.isFinite(parsed.updatedAt)
+      ? { updatedAt: parsed.updatedAt }
+      : {}),
+  };
+}
+
 export function loadAppearanceSettings(): AppearanceSettings {
   try {
     const raw = localStorage.getItem(APPEARANCE_STORAGE_KEY);
     if (raw) {
-      const parsed = JSON.parse(raw) as Partial<AppearanceSettings>;
-      const basePreset = THEME_PRESETS.find((p) => p.id === parsed.presetId) ?? THEME_PRESETS[0];
-      const palette: ThemePalette = {
-        bg: normalizeHex(parsed.palette?.bg ?? "", basePreset.palette.bg),
-        surface: normalizeHex(parsed.palette?.surface ?? "", basePreset.palette.surface),
-        surfaceAlt: normalizeHex(parsed.palette?.surfaceAlt ?? "", basePreset.palette.surfaceAlt),
-        headerBg: normalizeHex(parsed.palette?.headerBg ?? "", basePreset.palette.headerBg),
-        border: normalizeHex(parsed.palette?.border ?? "", basePreset.palette.border),
-        text: normalizeHex(parsed.palette?.text ?? "", basePreset.palette.text),
-        textMuted: normalizeHex(parsed.palette?.textMuted ?? "", basePreset.palette.textMuted),
-        accent: normalizeHex(parsed.palette?.accent ?? "", basePreset.palette.accent),
-        accentText: normalizeHex(parsed.palette?.accentText ?? "", basePreset.palette.accentText),
-        progressTrack: normalizeHex(parsed.palette?.progressTrack ?? "", basePreset.palette.progressTrack),
-        progressFill: normalizeHex(parsed.palette?.progressFill ?? "", basePreset.palette.progressFill),
-      };
-      const surfaceStyle: SurfaceStyle =
-        parsed.surfaceStyle === "glass" || parsed.surfaceStyle === "glossy" || parsed.surfaceStyle === "solid"
-          ? parsed.surfaceStyle
-          : basePreset.surfaceStyle;
-      const screenZoom =
-        typeof parsed.screenZoom === "number" && Number.isFinite(parsed.screenZoom)
-          ? Math.max(70, Math.min(130, Math.round(parsed.screenZoom)))
-          : 100;
-      const fontZoom =
-        typeof parsed.fontZoom === "number" && Number.isFinite(parsed.fontZoom)
-          ? Math.max(75, Math.min(140, Math.round(parsed.fontZoom)))
-          : 100;
-      const isDark = typeof parsed.isDark === "boolean" ? parsed.isDark : !isHexLight(palette.bg);
-      return {
-        presetId: typeof parsed.presetId === "string" ? parsed.presetId : basePreset.id,
-        isDark,
-        surfaceStyle,
-        palette,
-        screenZoom,
-        fontZoom,
-      };
+      const sanitized = sanitizeAppearanceSettings(JSON.parse(raw));
+      if (sanitized) return sanitized;
     }
 
     const legacy = localStorage.getItem("h3_studio_theme");

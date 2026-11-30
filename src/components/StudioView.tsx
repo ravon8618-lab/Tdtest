@@ -64,6 +64,8 @@ interface StudioViewProps {
   onOpenMotor: () => void;
   onRefreshCatalog: () => Promise<void>;
   pendingPreset: { config: Partial<PresetConfig>; nonce: number } | null;
+  serverDraft: PresetConfig | null;
+  onDraftChange: (draft: PresetConfig) => void;
   isDark: boolean;
   onQuickToggleDark: () => void;
 }
@@ -72,6 +74,17 @@ const DRAFT_STORAGE_KEY = "h3_studio_draft_v2";
 const LEGACY_DRAFT_KEY = "h3_studio_draft_v1";
 const advancedInput = "w-full min-w-0 rounded-lg border px-2.5 py-2 text-sm disabled:opacity-65 h3-input";
 const fieldLabel = "block text-xs mb-1.5";
+
+function readInitialDraft(): Partial<PresetConfig> {
+  try {
+    const raw = localStorage.getItem(DRAFT_STORAGE_KEY) || localStorage.getItem(LEGACY_DRAFT_KEY);
+    const parsed = JSON.parse(raw || "null") as Partial<PresetConfig> | null;
+    if (parsed && typeof parsed === "object") return parsed;
+  } catch {
+    // Ignore storage failures
+  }
+  return {};
+}
 
 function readFileAsDataUrl(file: File): Promise<UploadedFile> {
   return new Promise((resolve, reject) => {
@@ -103,29 +116,37 @@ export function StudioView({
   onOpenMotor,
   onRefreshCatalog,
   pendingPreset,
+  serverDraft,
+  onDraftChange,
   isDark,
   onQuickToggleDark,
 }: StudioViewProps) {
-  const [mode, setMode] = useState<GenerationMode>("t2va");
-  const [prompt, setPrompt] = useState("");
-  const [seconds, setSeconds] = useState(5);
-  const [resPreset, setResPreset] = useState<ResolutionPresetKey>("draft");
-  const [customWidth, setCustomWidth] = useState("768");
-  const [customHeight, setCustomHeight] = useState("512");
-  const [seed, setSeed] = useState("-1");
-  const [steps, setSteps] = useState("");
-  const [guidance, setGuidance] = useState("");
-  const [loras, setLoras] = useState<LoraOption[]>([]);
-  const [model, setModel] = useState("");
-  const [sampler, setSampler] = useState("");
-  const [samples, setSamples] = useState(1);
-  const [videoShift, setVideoShift] = useState("");
-  const [audioShift, setAudioShift] = useState("");
+  const initialDraftRef = useRef<Partial<PresetConfig> | null>(null);
+  if (initialDraftRef.current === null) {
+    initialDraftRef.current = readInitialDraft();
+  }
+  const initDraft = initialDraftRef.current;
+
+  const [mode, setMode] = useState<GenerationMode>(initDraft.mode ?? "t2va");
+  const [prompt, setPrompt] = useState(typeof initDraft.prompt === "string" ? initDraft.prompt : "");
+  const [seconds, setSeconds] = useState(typeof initDraft.seconds === "number" ? initDraft.seconds : 5);
+  const [resPreset, setResPreset] = useState<ResolutionPresetKey>(initDraft.resPreset ?? "draft");
+  const [customWidth, setCustomWidth] = useState(typeof initDraft.customWidth === "string" ? initDraft.customWidth : "768");
+  const [customHeight, setCustomHeight] = useState(typeof initDraft.customHeight === "string" ? initDraft.customHeight : "512");
+  const [seed, setSeed] = useState(typeof initDraft.seed === "string" ? initDraft.seed : "-1");
+  const [steps, setSteps] = useState(typeof initDraft.steps === "string" ? initDraft.steps : "");
+  const [guidance, setGuidance] = useState(typeof initDraft.guidance === "string" ? initDraft.guidance : "");
+  const [loras, setLoras] = useState<LoraOption[]>(Array.isArray(initDraft.loras) ? initDraft.loras : []);
+  const [model, setModel] = useState(typeof initDraft.model === "string" ? initDraft.model : "");
+  const [sampler, setSampler] = useState(typeof initDraft.sampler === "string" ? initDraft.sampler : "");
+  const [samples, setSamples] = useState(typeof initDraft.samples === "number" ? initDraft.samples : 1);
+  const [videoShift, setVideoShift] = useState(typeof initDraft.videoShift === "string" ? initDraft.videoShift : "");
+  const [audioShift, setAudioShift] = useState(typeof initDraft.audioShift === "string" ? initDraft.audioShift : "");
   const [showAdvanced, setShowAdvanced] = useState(false);
 
   const [firstFrame, setFirstFrame] = useState<UploadedFile | null>(null);
   const [lastFrame, setLastFrame] = useState<UploadedFile | null>(null);
-  const [useEndFrame, setUseEndFrame] = useState(false);
+  const [useEndFrame, setUseEndFrame] = useState(Boolean(initDraft.useEndFrame));
   const [refs, setRefs] = useState<UploadedFile[]>([]);
 
   const [submitting, setSubmitting] = useState(false);
@@ -234,59 +255,79 @@ export function StudioView({
     }
   };
 
-  // Restore full draft settings on mount
+  const didMountPersistRef = useRef(false);
+  const lastHydratedSigRef = useRef<string | null>(null);
+
+  const draftSignature = (d: Partial<PresetConfig>) =>
+    JSON.stringify({
+      mode: d.mode ?? "t2va",
+      prompt: d.prompt ?? "",
+      seconds: d.seconds ?? 5,
+      resPreset: d.resPreset ?? "draft",
+      customWidth: d.customWidth ?? "768",
+      customHeight: d.customHeight ?? "512",
+      seed: d.seed ?? "-1",
+      steps: d.steps ?? "",
+      guidance: d.guidance ?? "",
+      model: d.model ?? "",
+      sampler: d.sampler ?? "",
+      samples: d.samples ?? 1,
+      videoShift: d.videoShift ?? "",
+      audioShift: d.audioShift ?? "",
+      useEndFrame: Boolean(d.useEndFrame),
+      loras: d.loras ?? [],
+    });
+
+  // Hydrate Studio settings from server preferences (used on incognito / fresh origins)
   useEffect(() => {
+    if (!serverDraft) return;
+    lastHydratedSigRef.current = draftSignature(serverDraft);
+    applyPresetConfig(serverDraft);
     try {
-      const raw = localStorage.getItem(DRAFT_STORAGE_KEY) || localStorage.getItem(LEGACY_DRAFT_KEY);
-      const saved = JSON.parse(raw || "null") as Partial<PresetConfig> | null;
-      if (saved && typeof saved === "object") {
-        if (saved.mode) setMode(saved.mode);
-        if (typeof saved.prompt === "string") setPrompt(saved.prompt);
-        if (typeof saved.seconds === "number") setSeconds(saved.seconds);
-        if (saved.resPreset) setResPreset(saved.resPreset);
-        if (typeof saved.customWidth === "string") setCustomWidth(saved.customWidth);
-        if (typeof saved.customHeight === "string") setCustomHeight(saved.customHeight);
-        if (typeof saved.seed === "string") setSeed(saved.seed);
-        if (typeof saved.steps === "string") setSteps(saved.steps);
-        if (typeof saved.guidance === "string") setGuidance(saved.guidance);
-        if (typeof saved.model === "string") setModel(saved.model);
-        if (typeof saved.sampler === "string") setSampler(saved.sampler);
-        if (typeof saved.samples === "number") setSamples(saved.samples);
-        if (typeof saved.videoShift === "string") setVideoShift(saved.videoShift);
-        if (typeof saved.audioShift === "string") setAudioShift(saved.audioShift);
-        if (typeof saved.useEndFrame === "boolean") setUseEndFrame(saved.useEndFrame);
-        if (Array.isArray(saved.loras)) setLoras(saved.loras);
-      }
+      localStorage.setItem(DRAFT_STORAGE_KEY, JSON.stringify(serverDraft));
     } catch {
       // Ignore storage failures
     }
-  }, []);
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [serverDraft]);
 
-  // Persist full draft settings
+  // Persist full draft settings whenever the user changes something
   useEffect(() => {
+    if (!didMountPersistRef.current) {
+      didMountPersistRef.current = true;
+      return;
+    }
+    const toStore: PresetConfig = {
+      mode,
+      prompt,
+      seconds,
+      resPreset,
+      customWidth,
+      customHeight,
+      seed,
+      steps,
+      guidance,
+      model,
+      sampler,
+      samples,
+      videoShift,
+      audioShift,
+      useEndFrame,
+      loras,
+      updatedAt: Date.now(),
+    };
+    const sig = draftSignature(toStore);
+    if (lastHydratedSigRef.current === sig) {
+      lastHydratedSigRef.current = null;
+      return;
+    }
+    lastHydratedSigRef.current = null;
     try {
-      const toStore: PresetConfig = {
-        mode,
-        prompt,
-        seconds,
-        resPreset,
-        customWidth,
-        customHeight,
-        seed,
-        steps,
-        guidance,
-        model,
-        sampler,
-        samples,
-        videoShift,
-        audioShift,
-        useEndFrame,
-        loras,
-      };
       localStorage.setItem(DRAFT_STORAGE_KEY, JSON.stringify(toStore));
     } catch {
       // Ignore storage failures
     }
+    onDraftChange(toStore);
   }, [
     mode,
     prompt,
@@ -304,6 +345,7 @@ export function StudioView({
     audioShift,
     useEndFrame,
     loras,
+    onDraftChange,
   ]);
 
   // Receive reuse requests from GalleryView or QueueView
@@ -388,14 +430,15 @@ export function StudioView({
     setRefs((prev) => prev.filter((_, idx) => idx !== index));
   };
 
-  const handleImportTxt = async (fileList: FileList | null) => {
-    if (!fileList || fileList.length === 0) return;
+  const handleImportTxt = async (file: File | undefined) => {
+    if (!file) return;
+    const fileName = file.name || "config.txt";
     try {
-      const text = await fileList[0].text();
+      const text = await file.text();
       const parsed = parsePresetTxt(text);
       applyPresetConfig(
         parsed,
-        `Configuração "${fileList[0].name}" importada com sucesso.`
+        `Configuração "${fileName}" importada com sucesso.`
       );
     } catch (err) {
       setPresetNotice({
@@ -608,8 +651,9 @@ export function StudioView({
             accept=".txt,text/plain"
             className="hidden"
             onChange={(e) => {
-              void handleImportTxt(e.target.files);
+              const selectedFile = e.target.files?.[0];
               e.target.value = "";
+              void handleImportTxt(selectedFile);
             }}
           />
           <div className="grid grid-cols-2 gap-2">

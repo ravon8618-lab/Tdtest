@@ -17,7 +17,9 @@ import { currentEngineUrl, engineFetch } from "./utils/engineClient";
 import { presetFromJobParams } from "./utils/presetTxt";
 import {
   applyAppearanceSettings,
+  hasSavedLocalAppearance,
   loadAppearanceSettings,
+  sanitizeAppearanceSettings,
   THEME_PRESETS,
 } from "./utils/themeSystem";
 
@@ -28,9 +30,23 @@ const disconnected: EngineStatus = {
   bridgeMode: "local",
 };
 
+const DRAFT_STORAGE_KEY = "h3_studio_draft_v2";
+
+function readLocalDraftUpdatedAt(): number {
+  try {
+    const raw = localStorage.getItem(DRAFT_STORAGE_KEY);
+    if (!raw) return 0;
+    const parsed = JSON.parse(raw) as { updatedAt?: number };
+    return typeof parsed?.updatedAt === "number" ? parsed.updatedAt : 1;
+  } catch {
+    return 0;
+  }
+}
+
 export default function App() {
   const [activeTab, setActiveTab] = useState<AppTab>("studio");
   const [appearance, setAppearance] = useState<AppearanceSettings>(loadAppearanceSettings);
+  const [serverDraft, setServerDraft] = useState<PresetConfig | null>(null);
 
   const [status, setStatus] = useState<EngineStatus>(disconnected);
   const [history, setHistory] = useState<HistoryEntry[]>([]);
@@ -42,10 +58,81 @@ export default function App() {
   } | null>(null);
 
   const prevActiveIdsRef = useRef<Set<string>>(new Set());
+  const appearanceDirtyRef = useRef(false);
+  const draftDirtyRef = useRef(false);
+  const appearanceRef = useRef(appearance);
+  appearanceRef.current = appearance;
+  const prefSaveTimerRef = useRef<number | null>(null);
+  const pendingPrefPatchRef = useRef<{ appearance?: AppearanceSettings; draft?: PresetConfig }>({});
 
   useEffect(() => {
     applyAppearanceSettings(appearance);
   }, [appearance]);
+
+  const flushServerPreferences = useCallback(async () => {
+    const payload = pendingPrefPatchRef.current;
+    if (!payload.appearance && !payload.draft) return;
+    pendingPrefPatchRef.current = {};
+    try {
+      await engineFetch("/api/preferences", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+    } catch {
+      // LocalStorage already holds the latest copy when backend is offline
+    }
+  }, []);
+
+  const queueServerPreferenceSave = useCallback(
+    (patch: { appearance?: AppearanceSettings; draft?: PresetConfig }) => {
+      pendingPrefPatchRef.current = { ...pendingPrefPatchRef.current, ...patch };
+      if (prefSaveTimerRef.current) {
+        window.clearTimeout(prefSaveTimerRef.current);
+      }
+      prefSaveTimerRef.current = window.setTimeout(() => {
+        prefSaveTimerRef.current = null;
+        void flushServerPreferences();
+      }, 300);
+    },
+    [flushServerPreferences]
+  );
+
+  const loadPreferences = useCallback(async () => {
+    try {
+      const res = await engineFetch("/api/preferences", { signal: AbortSignal.timeout(8000) });
+      if (!res.ok || !res.headers.get("content-type")?.includes("application/json")) return;
+      const data = (await res.json()) as { appearance?: unknown; draft?: unknown };
+      if (!data || typeof data !== "object") return;
+
+      const remoteAppearance = sanitizeAppearanceSettings(data.appearance);
+      const localHasAppearance = hasSavedLocalAppearance();
+      const localAppearanceTs = appearanceRef.current.updatedAt ?? (localHasAppearance ? 1 : 0);
+      const remoteAppearanceTs = remoteAppearance?.updatedAt ?? (remoteAppearance ? 1 : 0);
+
+      if (
+        remoteAppearance &&
+        !appearanceDirtyRef.current &&
+        (!localHasAppearance || remoteAppearanceTs >= localAppearanceTs)
+      ) {
+        applyAppearanceSettings(remoteAppearance);
+        setAppearance(remoteAppearance);
+      } else if (localHasAppearance && localAppearanceTs > remoteAppearanceTs) {
+        queueServerPreferenceSave({ appearance: appearanceRef.current });
+      }
+
+      if (data.draft && typeof data.draft === "object" && !draftDirtyRef.current) {
+        const remoteDraft = data.draft as PresetConfig;
+        const localDraftTs = readLocalDraftUpdatedAt();
+        const remoteDraftTs = typeof remoteDraft.updatedAt === "number" ? remoteDraft.updatedAt : 1;
+        if (localDraftTs === 0 || remoteDraftTs >= localDraftTs) {
+          setServerDraft(remoteDraft);
+        }
+      }
+    } catch {
+      // Ignore transient preference fetch failures
+    }
+  }, [queueServerPreferenceSave]);
 
   const loadStatus = useCallback(async () => {
     try {
@@ -109,9 +196,10 @@ export default function App() {
 
   useEffect(() => {
     void loadStatus();
+    void loadPreferences();
     void loadHistory();
     void loadJobs();
-  }, [loadStatus, loadHistory, loadJobs]);
+  }, [loadStatus, loadPreferences, loadHistory, loadJobs]);
 
   const activeQueueCount = jobs.filter(
     (j) => j.status === "queued" || j.status === "running"
@@ -126,18 +214,34 @@ export default function App() {
     return () => window.clearInterval(id);
   }, [activeQueueCount, loadJobs]);
 
+  const handleAppearanceChange = (next: AppearanceSettings) => {
+    const stamped: AppearanceSettings = { ...next, updatedAt: Date.now() };
+    appearanceDirtyRef.current = true;
+    applyAppearanceSettings(stamped);
+    setAppearance(stamped);
+    queueServerPreferenceSave({ appearance: stamped });
+  };
+
   const handleQuickToggleDark = () => {
     const targetPreset = appearance.isDark
       ? THEME_PRESETS.find((p) => p.id === "white")!
       : THEME_PRESETS.find((p) => p.id === "default-dark")!;
-    setAppearance((prev) => ({
-      ...prev,
+    handleAppearanceChange({
+      ...appearance,
       presetId: targetPreset.id,
       isDark: targetPreset.isDark,
       surfaceStyle: targetPreset.surfaceStyle,
       palette: { ...targetPreset.palette },
-    }));
+    });
   };
+
+  const handleDraftChange = useCallback(
+    (nextDraft: PresetConfig) => {
+      draftDirtyRef.current = true;
+      queueServerPreferenceSave({ draft: nextDraft });
+    },
+    [queueServerPreferenceSave]
+  );
 
   const handleReuseParams = (params: JobParams) => {
     setPendingPreset({
@@ -188,6 +292,8 @@ export default function App() {
             onOpenMotor={() => setActiveTab("motor")}
             onRefreshCatalog={loadStatus}
             pendingPreset={pendingPreset}
+            serverDraft={serverDraft}
+            onDraftChange={handleDraftChange}
             isDark={appearance.isDark}
             onQuickToggleDark={handleQuickToggleDark}
           />
@@ -224,7 +330,7 @@ export default function App() {
         )}
 
         {activeTab === "appearance" && (
-          <AppearanceView settings={appearance} onChange={setAppearance} />
+          <AppearanceView settings={appearance} onChange={handleAppearanceChange} />
         )}
 
         {activeTab === "motor" && (
@@ -235,6 +341,7 @@ export default function App() {
               setHistory([]);
               setJobs([]);
               await loadStatus();
+              await loadPreferences();
               await loadHistory();
               await loadJobs();
             }}

@@ -56,6 +56,7 @@ const OUT_DIR = path.join(DATA_DIR, "outputs");
 const UP_DIR = path.join(DATA_DIR, "uploads");
 const HISTORY_FILE = path.join(OUT_DIR, "history.json");
 const BRIDGE_FILE = path.join(DATA_DIR, "bridge.json");
+const PREFS_FILE = path.join(DATA_DIR, "preferences.json");
 
 fs.mkdirSync(OUT_DIR, { recursive: true });
 fs.mkdirSync(UP_DIR, { recursive: true });
@@ -135,6 +136,7 @@ let bridgeState: BridgeState = loadJson<BridgeState>(BRIDGE_FILE, {
   remoteUrl: "",
   remoteToken: "",
 });
+let preferencesState: Record<string, unknown> = loadJson<Record<string, unknown>>(PREFS_FILE, {});
 
 const JOBS = new Map<string, InternalJob>();
 const JOB_QUEUE: string[] = [];
@@ -606,6 +608,64 @@ async function createServer() {
       busy,
       bridgeMode: "local",
     });
+  });
+
+  // Preferences persistence (appearance, zoom, studio draft)
+  app.get("/api/preferences", async (_req: Request, res: Response) => {
+    if (bridgeState.mode === "remote" && bridgeState.remoteUrl) {
+      try {
+        const r = await fetchRemote(
+          bridgeState.remoteUrl,
+          bridgeState.remoteToken,
+          "/api/preferences"
+        );
+        const data = await r.json();
+        res.status(r.status).json(data);
+        return;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        res.status(502).json({ error: msg });
+        return;
+      }
+    }
+    res.json(preferencesState);
+  });
+
+  app.put("/api/preferences", async (req: Request, res: Response) => {
+    if (bridgeState.mode === "remote" && bridgeState.remoteUrl) {
+      try {
+        const r = await fetchRemote(
+          bridgeState.remoteUrl,
+          bridgeState.remoteToken,
+          "/api/preferences",
+          {
+            method: "PUT",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(req.body),
+          }
+        );
+        const data = await r.json();
+        res.status(r.status).json(data);
+        return;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        res.status(502).json({ error: msg });
+        return;
+      }
+    }
+    const body = req.body as Record<string, unknown>;
+    if (!body || typeof body !== "object") {
+      res.status(400).json({ error: "Formato inválido." });
+      return;
+    }
+    if (body.appearance && typeof body.appearance === "object") {
+      preferencesState = { ...preferencesState, appearance: body.appearance };
+    }
+    if (body.draft && typeof body.draft === "object") {
+      preferencesState = { ...preferencesState, draft: body.draft };
+    }
+    saveJson(PREFS_FILE, preferencesState);
+    res.json(preferencesState);
   });
 
   // History endpoint

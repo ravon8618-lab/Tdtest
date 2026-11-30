@@ -34,7 +34,7 @@ export function TopBar({
 
   return (
     <header className="border-b h3-header sticky top-0 z-30">
-      <div className="max-w-[1440px] mx-auto px-6 min-h-16 flex flex-wrap sm:flex-nowrap items-center justify-between gap-x-4 gap-y-1 py-2">
+      <div className="max-w-[1440px] mx-auto px-4 sm:px-6 min-h-16 flex flex-wrap sm:flex-nowrap items-center justify-between gap-x-4 gap-y-1 py-2">
         <button
           type="button"
           onClick={() => onSelectTab("studio")}
@@ -46,7 +46,7 @@ export function TopBar({
 
         <nav
           aria-label="Navegação principal"
-          className="order-last sm:order-none w-full sm:w-auto flex items-center gap-5 md:gap-7 overflow-x-auto"
+          className="order-last sm:order-none w-full sm:w-auto flex items-center gap-4 sm:gap-6 md:gap-7 overflow-x-auto"
         >
           {navItems.map((item) => {
             const isActive = activeTab === item.id;
@@ -55,7 +55,7 @@ export function TopBar({
                 key={item.id}
                 type="button"
                 onClick={() => onSelectTab(item.id)}
-                className="relative py-2 text-sm font-medium whitespace-nowrap shrink-0 cursor-pointer transition-colors duration-150 focus-visible:outline-2 focus-visible:outline-offset-4 rounded-sm tabular-nums"
+                className="relative py-2 text-[13px] sm:text-sm font-medium whitespace-nowrap shrink-0 cursor-pointer transition-colors duration-150 focus-visible:outline-2 focus-visible:outline-offset-4 rounded-sm tabular-nums"
                 style={{
                   color: isActive ? "var(--h3-text)" : "var(--h3-text-muted)",
                 }}
