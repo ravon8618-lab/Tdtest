@@ -2556,11 +2556,28 @@ class Wan2GPH3Engine:
             te_path = self._resolve_te_path()
             model_def = family_handler.query_model_def(model_type, {})
             model_def["qkv_splitting"] = False
-            vae_int8_candidate = self.models_dir / VIDEO_VAE_INT8_FILE
-            if vae_int8_candidate.is_file():
+
+            custom_vvae = self.models_dir / "MiniMax-H3" / "minimax_h3_video_vae_int8_convrot.safetensors"
+            std_vvae = self.models_dir / "minimax_h3" / "minimax_h3_video_vae_int8_convrot.safetensors"
+            if (self.models_dir / VIDEO_VAE_INT8_FILE).is_file():
                 model_def["video_vae_file"] = VIDEO_VAE_INT8_FILE
-            elif (self.models_dir / "minimax_h3" / "minimax_h3_video_vae_int8_convrot.safetensors").is_file():
+            elif custom_vvae.is_file():
+                model_def["video_vae_file"] = "MiniMax-H3/minimax_h3_video_vae_int8_convrot.safetensors"
+            elif std_vvae.is_file():
                 model_def["video_vae_file"] = "minimax_h3/minimax_h3_video_vae_int8_convrot.safetensors"
+
+            custom_avae = self.models_dir / "MiniMax-H3" / "minimax_h3_audio_vae_fp32.safetensors"
+            std_avae = self.models_dir / "MiniMax-H3-audio_vae_fp32.safetensors"
+            if custom_avae.is_file() and not std_avae.exists():
+                try:
+                    std_avae.symlink_to(custom_avae)
+                except OSError:
+                    try:
+                        os.link(custom_avae, std_avae)
+                    except OSError:
+                        pass
+            if "audio_vae_file" in model_def and custom_avae.is_file():
+                model_def["audio_vae_file"] = "MiniMax-H3/minimax_h3_audio_vae_fp32.safetensors"
 
             print(f"[Wan2GP] Carregando {ckpt_path.name} ({model_type}) + {Path(te_path).name}...", flush=True)
             pipeline, _ = family_handler.load_model(
