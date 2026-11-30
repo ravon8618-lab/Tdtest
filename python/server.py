@@ -83,7 +83,9 @@ def kind_of(name: str, mime: str) -> str:
 def worker():
     while True:
         jid = QUEUE.get()
-        job = JOBS[jid]
+        job = JOBS.get(jid)
+        if not job or job.get("status") == "cancelled":
+            continue
         job["status"], job["started"] = "running", time.time()
 
         def progress(frac, msg):
@@ -112,7 +114,7 @@ threading.Thread(target=worker, daemon=True).start()
 
 
 def public(job):
-    keys = ("id", "status", "progress", "message", "error", "result", "created", "started", "params")
+    keys = ("id", "status", "progress", "message", "error", "result", "created", "started", "finished", "params")
     out = {k: job.get(k) for k in keys}
     out["queue_position"] = None
     if job["status"] == "queued":
@@ -120,6 +122,18 @@ def public(job):
         waiting.sort(key=lambda j: j["created"])
         out["queue_position"] = next((index for index, item in enumerate(waiting, 1) if item["id"] == job["id"]), None)
     return out
+
+
+def public_jobs():
+    items = list(JOBS.values())
+    running = [j for j in items if j["status"] == "running"]
+    queued = sorted((j for j in items if j["status"] == "queued"), key=lambda j: j["created"])
+    finished = sorted(
+        (j for j in items if j["status"] in ("done", "error", "cancelled")),
+        key=lambda j: j.get("finished") or j.get("created") or 0,
+        reverse=True,
+    )[:40]
+    return [public(j) for j in (running + queued + finished)]
 
 
 def number(data, name, minimum, maximum, *, integer=False, default=None):
@@ -336,6 +350,8 @@ class Handler(BaseHTTPRequestHandler):
                         media += f"?expires={expires}&signature={media_signature(media, expires)}"
                     entries.append({**entry, "mediaPath": media})
             return self._json(entries)
+        if path == "/api/jobs":
+            return self._json(public_jobs())
         m = re.match(r"/api/jobs/([a-f0-9]+)$", path)
         if m:
             job = JOBS.get(m.group(1))
@@ -422,7 +438,24 @@ class Handler(BaseHTTPRequestHandler):
     def do_DELETE(self):
         if not self._auth():
             return
-        m = re.match(r"/api/history/([a-f0-9]+)$", urlparse(self.path).path)
+        req_path = urlparse(self.path).path
+        m_job = re.match(r"/api/jobs/([a-f0-9]+)$", req_path)
+        if m_job:
+            jid = m_job.group(1)
+            job = JOBS.get(jid)
+            if not job:
+                return self._json({"error": "job não existe"}, 404)
+            if job["status"] == "running":
+                return self._json({"error": "Esta geração já está em execução e não pode ser removida."}, 409)
+            if job["status"] == "queued":
+                job["status"] = "cancelled"
+                job["message"] = "cancelado"
+                job["finished"] = time.time()
+                return self._json({"ok": True, "cancelled": True, "job": public(job)})
+            JOBS.pop(jid, None)
+            return self._json({"ok": True, "removed": True})
+
+        m = re.match(r"/api/history/([a-f0-9]+)$", req_path)
         if not m:
             return self._json({"error": "rota inexistente"}, 404)
         with LOCK:

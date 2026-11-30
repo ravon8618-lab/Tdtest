@@ -1,12 +1,14 @@
 import { useMemo, useState } from "react";
-import { Download, Search, Trash2 } from "lucide-react";
-import type { GenerationMode, HistoryEntry } from "../types";
+import { Download, FileDown, RotateCcw, Search, Trash2 } from "lucide-react";
+import type { GenerationMode, HistoryEntry, JobParams } from "../types";
 import { engineFetch, outputUrl } from "../utils/engineClient";
 import { formatTimestamp, MODE_LABELS } from "../utils/h3Math";
+import { downloadPresetTxt, presetFromJobParams } from "../utils/presetTxt";
 
 interface GalleryViewProps {
   history: HistoryEntry[];
   onOpenInStudio: (entry: HistoryEntry) => void;
+  onReuseParams: (params: JobParams) => void;
   onHistoryChanged: () => Promise<void>;
   onGoToStudio: () => void;
 }
@@ -16,6 +18,7 @@ type FilterOption = "all" | GenerationMode;
 export function GalleryView({
   history,
   onOpenInStudio,
+  onReuseParams,
   onHistoryChanged,
   onGoToStudio,
 }: GalleryViewProps) {
@@ -50,27 +53,36 @@ export function GalleryView({
     <div className="max-w-[1440px] mx-auto px-6 py-6 flex flex-col gap-6">
       <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
         <div>
-          <h1 className="font-display text-xl font-semibold text-neutral-900 dark:text-[#F1F3F6] text-balance">
+          <h1
+            className="font-display text-xl font-semibold text-balance"
+            style={{ color: "var(--h3-text)" }}
+          >
             Galeria de criações
           </h1>
-          <p className="text-sm text-neutral-500 dark:text-[#8E96A4] mt-0.5 tabular-nums">
+          <p
+            className="text-sm mt-0.5 tabular-nums"
+            style={{ color: "var(--h3-text-muted)" }}
+          >
             {history.length} {history.length === 1 ? "arquivo salvo" : "arquivos salvos"}
           </p>
         </div>
 
         <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-3">
           <div className="relative">
-            <Search className="w-4 h-4 text-neutral-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+            <Search
+              className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none"
+              style={{ color: "var(--h3-text-muted)" }}
+            />
             <input
               type="search"
               value={query}
               onChange={(e) => setQuery(e.target.value)}
               placeholder="Buscar no prompt…"
-              className="pl-9 pr-3 py-2 text-sm rounded-lg bg-white dark:bg-[#161920] border border-neutral-200 dark:border-[#232732] text-neutral-900 dark:text-[#E8EBEF] w-full sm:w-64 focus:outline-2 focus:outline-[#5B7CFA]"
+              className="pl-9 pr-3 py-2 text-sm rounded-lg border w-full sm:w-64 h3-input"
             />
           </div>
 
-          <div className="flex items-center gap-1 p-1 bg-neutral-100 dark:bg-[#161920] border border-neutral-200 dark:border-[#232732] rounded-lg overflow-x-auto">
+          <div className="flex items-center gap-1 p-1 border rounded-lg overflow-x-auto h3-card">
             {filterButtons.map((btn) => {
               const active = filter === btn.id;
               return (
@@ -79,10 +91,9 @@ export function GalleryView({
                   type="button"
                   onClick={() => setFilter(btn.id)}
                   className={`px-3 py-1.5 text-xs font-medium rounded-md whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
-                    active
-                      ? "bg-[#5B7CFA] text-white"
-                      : "text-neutral-600 hover:text-neutral-900 dark:text-[#949BA8] dark:hover:text-white"
+                    active ? "h3-accent-btn" : ""
                   }`}
+                  style={!active ? { color: "var(--h3-text-muted)" } : undefined}
                 >
                   {btn.label}
                 </button>
@@ -93,13 +104,13 @@ export function GalleryView({
       </div>
 
       {filtered.length === 0 ? (
-        <div className="bg-white dark:bg-[#161920] border border-neutral-200 dark:border-[#232732] rounded-xl p-12 text-center flex flex-col items-center gap-3">
-          <p className="text-sm font-medium text-neutral-800 dark:text-[#E8EBEF]">
+        <div className="border rounded-xl p-12 text-center flex flex-col items-center gap-3 h3-card">
+          <p className="text-sm font-medium" style={{ color: "var(--h3-text)" }}>
             {history.length === 0
               ? "Sua galeria ainda está vazia"
               : "Nenhum item corresponde ao filtro atual"}
           </p>
-          <p className="text-xs text-neutral-500 dark:text-[#8E96A4] max-w-md">
+          <p className="text-xs max-w-md" style={{ color: "var(--h3-text-muted)" }}>
             {history.length === 0
               ? "Gere seu primeiro vídeo ou imagem no Estúdio para começar a montar seu histórico."
               : "Limpe a busca ou troque o modo selecionado para ver outros arquivos."}
@@ -108,7 +119,7 @@ export function GalleryView({
             <button
               type="button"
               onClick={onGoToStudio}
-              className="mt-2 px-4 py-2 rounded-lg text-xs font-semibold bg-[#5B7CFA] text-white hover:bg-[#4A6BE8] cursor-pointer"
+              className="mt-2 px-4 py-2 rounded-lg text-xs font-semibold h3-accent-btn cursor-pointer"
             >
               Ir para o Estúdio
             </button>
@@ -119,7 +130,8 @@ export function GalleryView({
                 setQuery("");
                 setFilter("all");
               }}
-              className="mt-2 px-4 py-2 rounded-lg text-xs font-medium border border-neutral-200 dark:border-[#262B37] text-neutral-700 dark:text-[#DDE1E8] cursor-pointer"
+              className="mt-2 px-4 py-2 rounded-lg text-xs font-medium border h3-surface-alt cursor-pointer"
+              style={{ color: "var(--h3-text)" }}
             >
               Limpar filtros
             </button>
@@ -130,7 +142,7 @@ export function GalleryView({
           {filtered.map((entry) => (
             <article
               key={entry.id}
-              className="bg-white dark:bg-[#161920] border border-neutral-200 dark:border-[#232732] rounded-xl overflow-hidden flex flex-col"
+              className="border rounded-xl overflow-hidden flex flex-col h3-card"
             >
               <button
                 type="button"
@@ -156,63 +168,108 @@ export function GalleryView({
 
               <div className="p-4 flex flex-col gap-3 flex-1 justify-between">
                 <div>
-                  <p className="text-xs text-neutral-500 dark:text-[#8E96A4] font-mono tabular-nums mb-1.5">
+                  <p
+                    className="text-xs font-mono tabular-nums mb-1.5 truncate"
+                    style={{ color: "var(--h3-text-muted)" }}
+                  >
                     {MODE_LABELS[entry.params.mode]} · {formatTimestamp(entry.created)}
                     {entry.params.width && entry.params.height
                       ? ` · ${entry.params.width}×${entry.params.height}`
                       : ""}
                   </p>
-                  <p className="text-sm text-neutral-800 dark:text-[#E8EBEF] line-clamp-2 leading-snug">
+                  <p
+                    className="text-sm line-clamp-2 leading-snug"
+                    style={{ color: "var(--h3-text)" }}
+                  >
                     {entry.params.prompt}
                   </p>
+                  {entry.params.model && (
+                    <p
+                      className="text-[11px] font-mono truncate mt-1.5"
+                      style={{ color: "var(--h3-text-muted)" }}
+                    >
+                      {entry.params.model}
+                    </p>
+                  )}
                 </div>
 
-                <div className="flex items-center justify-between gap-2 pt-2 border-t border-neutral-100 dark:border-[#20242E]">
-                  <button
-                    type="button"
-                    onClick={() => onOpenInStudio(entry)}
-                    className="text-xs font-medium text-[#5B7CFA] hover:underline underline-offset-4 cursor-pointer"
-                  >
-                    Abrir no palco
-                  </button>
-
-                  <div className="flex items-center gap-2">
-                    <a
-                      href={outputUrl(entry, true)}
-                      download={entry.file}
-                      aria-label="Baixar arquivo"
-                      className="p-1.5 text-neutral-500 hover:text-neutral-900 dark:text-[#949BA8] dark:hover:text-white rounded-md"
+                <div
+                  className="flex flex-col gap-2.5 pt-2.5 border-t"
+                  style={{ borderColor: "var(--h3-border)" }}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <button
+                      type="button"
+                      onClick={() => onReuseParams(entry.params)}
+                      className="inline-flex items-center gap-1 text-xs font-semibold hover:underline underline-offset-4 cursor-pointer"
+                      style={{ color: "var(--h3-accent)" }}
                     >
-                      <Download className="w-4 h-4" />
-                    </a>
+                      <RotateCcw className="w-3.5 h-3.5" />
+                      <span>Reusar config</span>
+                    </button>
 
-                    {confirmId === entry.id ? (
-                      <div className="flex items-center gap-1">
-                        <button
-                          type="button"
-                          onClick={() => void handleDelete(entry.id)}
-                          className="px-2 py-1 text-[11px] font-medium rounded bg-red-600 text-white cursor-pointer"
-                        >
-                          Confirmar
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => setConfirmId(null)}
-                          className="px-1.5 py-1 text-[11px] text-neutral-500 cursor-pointer"
-                        >
-                          Não
-                        </button>
-                      </div>
-                    ) : (
-                      <button
-                        type="button"
-                        aria-label="Apagar arquivo"
-                        onClick={() => setConfirmId(entry.id)}
-                        className="p-1.5 text-neutral-500 hover:text-red-500 dark:text-[#949BA8] dark:hover:text-red-400 rounded-md cursor-pointer"
+                    <button
+                      type="button"
+                      onClick={() => onOpenInStudio(entry)}
+                      className="text-xs font-medium hover:underline underline-offset-4 cursor-pointer"
+                      style={{ color: "var(--h3-text)" }}
+                    >
+                      Abrir no palco
+                    </button>
+                  </div>
+
+                  <div className="flex items-center justify-between gap-2">
+                    <button
+                      type="button"
+                      onClick={() => downloadPresetTxt(presetFromJobParams(entry.params), entry.id)}
+                      className="inline-flex items-center gap-1 text-[11px] hover:underline cursor-pointer"
+                      style={{ color: "var(--h3-text-muted)" }}
+                    >
+                      <FileDown className="w-3.5 h-3.5" />
+                      <span>Exportar .txt</span>
+                    </button>
+
+                    <div className="flex items-center gap-1.5">
+                      <a
+                        href={outputUrl(entry, true)}
+                        download={entry.file}
+                        aria-label="Baixar arquivo"
+                        className="p-1.5 rounded-md hover:opacity-80"
+                        style={{ color: "var(--h3-text-muted)" }}
                       >
-                        <Trash2 className="w-4 h-4" />
-                      </button>
-                    )}
+                        <Download className="w-4 h-4" />
+                      </a>
+
+                      {confirmId === entry.id ? (
+                        <div className="flex items-center gap-1">
+                          <button
+                            type="button"
+                            onClick={() => void handleDelete(entry.id)}
+                            className="px-2 py-1 text-[11px] font-medium rounded bg-red-600 text-white cursor-pointer"
+                          >
+                            Confirmar
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setConfirmId(null)}
+                            className="px-1.5 py-1 text-[11px] cursor-pointer"
+                            style={{ color: "var(--h3-text-muted)" }}
+                          >
+                            Não
+                          </button>
+                        </div>
+                      ) : (
+                        <button
+                          type="button"
+                          aria-label="Apagar arquivo"
+                          onClick={() => setConfirmId(entry.id)}
+                          className="p-1.5 hover:text-red-500 rounded-md cursor-pointer"
+                          style={{ color: "var(--h3-text-muted)" }}
+                        >
+                          <Trash2 className="w-4 h-4" />
+                        </button>
+                      )}
+                    </div>
                   </div>
                 </div>
               </div>

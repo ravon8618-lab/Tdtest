@@ -8,10 +8,14 @@ import {
   Copy,
   Dices,
   Download,
+  FileDown,
+  FileUp,
   Film,
   Image as ImageIcon,
+  Layers,
   Moon,
   Music,
+  Palette,
   RotateCcw,
   Sun,
   Trash2,
@@ -23,8 +27,10 @@ import type {
   EngineStatus,
   GenerationMode,
   HistoryEntry,
+  JobParams,
   JobStatus,
   LoraOption,
+  PresetConfig,
   ResolutionPresetKey,
   UploadedFile,
 } from "../types";
@@ -42,23 +48,30 @@ import {
   snap32,
   snapFrames,
 } from "../utils/h3Math";
+import { downloadPresetTxt, parsePresetTxt, presetFromJobParams } from "../utils/presetTxt";
 
 interface StudioViewProps {
   status: EngineStatus;
   history: HistoryEntry[];
+  jobs: JobStatus[];
   selectedEntry: HistoryEntry | null;
   onSelectEntry: (entry: HistoryEntry | null) => void;
   onHistoryChanged: () => Promise<void>;
+  onJobsSubmitted: () => Promise<void>;
+  onOpenQueue: () => void;
   onOpenGallery: () => void;
+  onOpenAppearance: () => void;
   onOpenMotor: () => void;
   onRefreshCatalog: () => Promise<void>;
-  theme: "dark" | "light";
-  onToggleTheme: () => void;
+  pendingPreset: { config: Partial<PresetConfig>; nonce: number } | null;
+  isDark: boolean;
+  onQuickToggleDark: () => void;
 }
 
-const STORAGE_KEY = "h3_studio_draft_v1";
-const advancedInput = "w-full min-w-0 rounded-lg bg-neutral-50 dark:bg-[#101218] border border-neutral-200 dark:border-[#262B37] px-2.5 py-2 text-sm text-neutral-900 dark:text-[#E8EBEF] disabled:opacity-65";
-const fieldLabel = "block text-xs text-neutral-500 dark:text-[#949BA8] mb-1.5";
+const DRAFT_STORAGE_KEY = "h3_studio_draft_v2";
+const LEGACY_DRAFT_KEY = "h3_studio_draft_v1";
+const advancedInput = "w-full min-w-0 rounded-lg border px-2.5 py-2 text-sm disabled:opacity-65 h3-input";
+const fieldLabel = "block text-xs mb-1.5";
 
 function readFileAsDataUrl(file: File): Promise<UploadedFile> {
   return new Promise((resolve, reject) => {
@@ -79,14 +92,19 @@ function readFileAsDataUrl(file: File): Promise<UploadedFile> {
 export function StudioView({
   status,
   history,
+  jobs,
   selectedEntry,
   onSelectEntry,
   onHistoryChanged,
+  onJobsSubmitted,
+  onOpenQueue,
   onOpenGallery,
+  onOpenAppearance,
   onOpenMotor,
   onRefreshCatalog,
-  theme,
-  onToggleTheme,
+  pendingPreset,
+  isDark,
+  onQuickToggleDark,
 }: StudioViewProps) {
   const [mode, setMode] = useState<GenerationMode>("t2va");
   const [prompt, setPrompt] = useState("");
@@ -110,9 +128,9 @@ export function StudioView({
   const [useEndFrame, setUseEndFrame] = useState(false);
   const [refs, setRefs] = useState<UploadedFile[]>([]);
 
-  const [activeJob, setActiveJob] = useState<JobStatus | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [stageError, setStageError] = useState<string | null>(null);
+  const [presetNotice, setPresetNotice] = useState<{ kind: "ok" | "err"; text: string } | null>(null);
   const [elapsedSeconds, setElapsedSeconds] = useState(0);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [copiedPrompt, setCopiedPrompt] = useState(false);
@@ -131,8 +149,9 @@ export function StudioView({
   const firstInputRef = useRef<HTMLInputElement>(null);
   const lastInputRef = useRef<HTMLInputElement>(null);
   const refsInputRef = useRef<HTMLInputElement>(null);
-  const pollTimerRef = useRef<number | null>(null);
-  const mounted = useRef(false);
+  const txtImportRef = useRef<HTMLInputElement>(null);
+  const lastAppliedNonceRef = useRef<number>(0);
+
   const catalog = status.catalog;
   const h3Video = status.engine === "h3" && mode !== "image";
   const compatibleModels = catalog?.models.filter((item) => item.modes.includes(mode)) ?? [];
@@ -151,10 +170,75 @@ export function StudioView({
     : [];
   const hasTurboConflict = modelIsTurbo && conflictingTurboLoras.length > 0;
 
-  // Restore draft settings on mount
+  const runningJob = jobs.find((j) => j.status === "running") ?? null;
+  const queuedJobs = jobs.filter((j) => j.status === "queued");
+  const activeStageJob = runningJob ?? queuedJobs[0] ?? null;
+  const activeCount = (runningJob ? 1 : 0) + queuedJobs.length;
+
+  const currentPresetConfig = (): PresetConfig => ({
+    mode,
+    prompt,
+    seconds,
+    resPreset,
+    customWidth,
+    customHeight,
+    seed,
+    steps,
+    guidance,
+    model: model || selectedModel?.id || "",
+    sampler: sampler || catalog?.samplers[0] || "",
+    samples,
+    videoShift,
+    audioShift,
+    useEndFrame,
+    loras,
+  });
+
+  const applyPresetConfig = (cfg: Partial<PresetConfig>, noticeText?: string) => {
+    const nextMode = cfg.mode ?? mode;
+    if (cfg.mode) setMode(cfg.mode);
+    if (typeof cfg.prompt === "string") setPrompt(cfg.prompt);
+    if (typeof cfg.seconds === "number") setSeconds(cfg.seconds);
+    if (typeof cfg.customWidth === "string") setCustomWidth(cfg.customWidth);
+    if (typeof cfg.customHeight === "string") setCustomHeight(cfg.customHeight);
+    if (cfg.resPreset) {
+      setResPreset(cfg.resPreset);
+    } else if (cfg.mode === "image" && (resPreset === "draft" || resPreset === "auto")) {
+      setResPreset("sq");
+    } else if ((nextMode === "t2va" || nextMode === "image") && resPreset === "auto") {
+      setResPreset("draft");
+    }
+    if (typeof cfg.seed === "string") setSeed(cfg.seed);
+    if (typeof cfg.steps === "string") setSteps(cfg.steps);
+    if (typeof cfg.guidance === "string") setGuidance(cfg.guidance);
+    if (typeof cfg.model === "string") setModel(cfg.model);
+    if (typeof cfg.sampler === "string") setSampler(cfg.sampler);
+    if (typeof cfg.samples === "number") setSamples(cfg.samples);
+    if (typeof cfg.videoShift === "string") setVideoShift(cfg.videoShift);
+    if (typeof cfg.audioShift === "string") setAudioShift(cfg.audioShift);
+    if (typeof cfg.useEndFrame === "boolean") setUseEndFrame(cfg.useEndFrame);
+    if (Array.isArray(cfg.loras)) setLoras(cfg.loras);
+
+    if (
+      cfg.model ||
+      (cfg.loras && cfg.loras.length > 0) ||
+      cfg.sampler ||
+      cfg.steps ||
+      cfg.videoShift ||
+      cfg.audioShift
+    ) {
+      setShowAdvanced(true);
+    }
+    if (noticeText) {
+      setPresetNotice({ kind: "ok", text: noticeText });
+    }
+  };
+
+  // Restore full draft settings on mount
   useEffect(() => {
     try {
-      const saved = JSON.parse(localStorage.getItem(STORAGE_KEY) || "null");
+      const raw = localStorage.getItem(DRAFT_STORAGE_KEY) || localStorage.getItem(LEGACY_DRAFT_KEY);
+      const saved = JSON.parse(raw || "null") as Partial<PresetConfig> | null;
       if (saved && typeof saved === "object") {
         if (saved.mode) setMode(saved.mode);
         if (typeof saved.prompt === "string") setPrompt(saved.prompt);
@@ -162,56 +246,98 @@ export function StudioView({
         if (saved.resPreset) setResPreset(saved.resPreset);
         if (typeof saved.customWidth === "string") setCustomWidth(saved.customWidth);
         if (typeof saved.customHeight === "string") setCustomHeight(saved.customHeight);
+        if (typeof saved.seed === "string") setSeed(saved.seed);
+        if (typeof saved.steps === "string") setSteps(saved.steps);
+        if (typeof saved.guidance === "string") setGuidance(saved.guidance);
+        if (typeof saved.model === "string") setModel(saved.model);
+        if (typeof saved.sampler === "string") setSampler(saved.sampler);
+        if (typeof saved.samples === "number") setSamples(saved.samples);
+        if (typeof saved.videoShift === "string") setVideoShift(saved.videoShift);
+        if (typeof saved.audioShift === "string") setAudioShift(saved.audioShift);
+        if (typeof saved.useEndFrame === "boolean") setUseEndFrame(saved.useEndFrame);
+        if (Array.isArray(saved.loras)) setLoras(saved.loras);
       }
     } catch {
       // Ignore storage failures
     }
   }, []);
 
-  // Persist draft settings
+  // Persist full draft settings
   useEffect(() => {
     try {
-      localStorage.setItem(
-        STORAGE_KEY,
-        JSON.stringify({
-          mode,
-          prompt,
-          seconds,
-          resPreset,
-          customWidth,
-          customHeight,
-        })
-      );
+      const toStore: PresetConfig = {
+        mode,
+        prompt,
+        seconds,
+        resPreset,
+        customWidth,
+        customHeight,
+        seed,
+        steps,
+        guidance,
+        model,
+        sampler,
+        samples,
+        videoShift,
+        audioShift,
+        useEndFrame,
+        loras,
+      };
+      localStorage.setItem(DRAFT_STORAGE_KEY, JSON.stringify(toStore));
     } catch {
       // Ignore storage failures
     }
-  }, [mode, prompt, seconds, resPreset, customWidth, customHeight]);
+  }, [
+    mode,
+    prompt,
+    seconds,
+    resPreset,
+    customWidth,
+    customHeight,
+    seed,
+    steps,
+    guidance,
+    model,
+    sampler,
+    samples,
+    videoShift,
+    audioShift,
+    useEndFrame,
+    loras,
+  ]);
 
-  // Elapsed timer during active job
+  // Receive reuse requests from GalleryView or QueueView
   useEffect(() => {
-    if (!activeJob || activeJob.status !== "running" || !activeJob.started) {
+    if (!pendingPreset || pendingPreset.nonce === lastAppliedNonceRef.current) return;
+    lastAppliedNonceRef.current = pendingPreset.nonce;
+    applyPresetConfig(
+      pendingPreset.config,
+      "Configurações aplicadas. Basta trocar as imagens ou o prompt e enviar."
+    );
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [pendingPreset]);
+
+  // Auto-dismiss preset notice after a few seconds
+  useEffect(() => {
+    if (!presetNotice) return;
+    const id = window.setTimeout(() => setPresetNotice(null), 4500);
+    return () => window.clearTimeout(id);
+  }, [presetNotice]);
+
+  // Elapsed timer during running job
+  useEffect(() => {
+    if (!runningJob || !runningJob.started) {
       setElapsedSeconds(0);
       return;
     }
     const update = () => {
       const now = Date.now() / 1000;
-      setElapsedSeconds(Math.max(0, now - (activeJob.started || now)));
+      setElapsedSeconds(Math.max(0, now - (runningJob.started || now)));
     };
     update();
     const id = window.setInterval(update, 500);
     return () => window.clearInterval(id);
-  }, [activeJob]);
-
-  // Cleanup polling on unmount
-  useEffect(() => {
-    mounted.current = true;
-    return () => {
-      mounted.current = false;
-      if (pollTimerRef.current) {
-        window.clearTimeout(pollTimerRef.current);
-      }
-    };
-  }, []);
+  }, [runningJob]);
 
   const handleModeChange = (nextMode: GenerationMode) => {
     setMode(nextMode);
@@ -262,47 +388,33 @@ export function StudioView({
     setRefs((prev) => prev.filter((_, idx) => idx !== index));
   };
 
-  const pollJob = async (jobId: string, remaining: string[] = [], retries = 0) => {
+  const handleImportTxt = async (fileList: FileList | null) => {
+    if (!fileList || fileList.length === 0) return;
     try {
-      const res = await engineFetch(`/api/jobs/${jobId}`, { signal: AbortSignal.timeout(10000) });
-      const job = (await res.json()) as JobStatus & { error?: string };
-      if (!mounted.current) return;
-      if (res.status === 404 || res.status === 401) {
-        setSubmitting(false);
-        setActiveJob(null);
-        setStageError(job.error || "A sessão do motor mudou. Reconecte o notebook.");
-        return;
-      }
-      if (!res.ok) throw new Error(job.error);
-      setActiveJob(job);
-
-      if (job.status === "done" || job.status === "error") {
-        if (job.status === "error") setStageError(job.error || "Falha inesperada na geração.");
-        if (job.status === "done") {
-          void onHistoryChanged();
-          const latestRes = await engineFetch("/api/history", { signal: AbortSignal.timeout(10000) }).catch(() => null);
-          const list = latestRes?.ok ? await latestRes.json().catch(() => []) as HistoryEntry[] : [];
-          const created = Array.isArray(list) && list.find((entry) => entry.id === jobId);
-          if (!mounted.current) return;
-          if (created) onSelectEntry(created);
-        }
-        setActiveJob(null);
-        if (remaining.length) void pollJob(remaining[0], remaining.slice(1));
-        else setSubmitting(false);
-        return;
-      }
-
-      pollTimerRef.current = window.setTimeout(() => void pollJob(jobId, remaining), 1200);
-    } catch {
-      if (!mounted.current) return;
-      if (retries >= 5) {
-        setSubmitting(false);
-        setActiveJob(null);
-        setStageError("A conexão caiu. Reconecte o notebook e confira a Galeria antes de enviar novamente.");
-        return;
-      }
-      pollTimerRef.current = window.setTimeout(() => void pollJob(jobId, remaining, retries + 1), 1800);
+      const text = await fileList[0].text();
+      const parsed = parsePresetTxt(text);
+      applyPresetConfig(
+        parsed,
+        `Configuração "${fileList[0].name}" importada com sucesso.`
+      );
+    } catch (err) {
+      setPresetNotice({
+        kind: "err",
+        text: err instanceof Error ? err.message : "Não foi possível importar o arquivo .txt.",
+      });
     }
+  };
+
+  const handleExportTxt = () => {
+    downloadPresetTxt(currentPresetConfig(), selectedModel?.id || mode);
+    setPresetNotice({ kind: "ok", text: "Arquivo .txt exportado com todas as configurações." });
+  };
+
+  const handleReuseJobParams = (params: JobParams) => {
+    applyPresetConfig(
+      presetFromJobParams(params),
+      "Configurações deste vídeo aplicadas ao Estúdio."
+    );
   };
 
   const handleGenerate = async () => {
@@ -370,15 +482,6 @@ export function StudioView({
     setStageError(null);
     setConfirmDeleteId(null);
     setSubmitting(true);
-    setActiveJob({
-      id: "pending",
-      status: "queued",
-      progress: 0,
-      message: "enviando solicitação…",
-      created: Date.now() / 1000,
-      params: { mode, prompt: trimmedPrompt },
-      queue_position: null,
-    });
 
     try {
       const res = await engineFetch("/api/generate", {
@@ -390,42 +493,19 @@ export function StudioView({
       if (!res.ok || !data.id) {
         throw new Error(data.error || `Erro HTTP ${res.status}`);
       }
-      void pollJob(data.id, data.ids?.slice(1));
-    } catch (err) {
-      setSubmitting(false);
-      setActiveJob(null);
-      setStageError(err instanceof Error ? err.message : "Não foi possível iniciar a geração.");
-    }
-  };
-
-  const handleReuseEntry = (entry: HistoryEntry) => {
-    setPrompt(entry.params.prompt);
-    setSeed(String(entry.params.seed_used ?? entry.params.seed ?? -1));
-    if (entry.params.seconds) {
-      setSeconds(entry.params.seconds);
-    }
-    setSteps(entry.params.steps ? String(entry.params.steps) : "");
-    setGuidance(
-      typeof entry.params.guidance === "number" ? String(entry.params.guidance) : ""
-    );
-    setLoras(entry.params.loras ?? (entry.params.lora ? [{ source: entry.params.lora, scale: entry.params.lora_scale ?? 1 }] : []));
-    setModel(entry.params.model ?? "");
-    setSampler(entry.params.sampler ?? "");
-    setSamples(entry.params.samples ?? 1);
-    setVideoShift(String(entry.params.video_shift ?? ""));
-    setAudioShift(String(entry.params.audio_shift ?? ""));
-    handleModeChange(entry.params.mode);
-    if (entry.params.width && entry.params.height) {
-      const matched = RESOLUTION_PRESETS.find(
-        (r) => r.width === entry.params.width && r.height === entry.params.height
-      );
-      if (matched) {
-        setResPreset(matched.key);
-      } else {
-        setResPreset("custom");
-        setCustomWidth(String(entry.params.width));
-        setCustomHeight(String(entry.params.height));
+      // Show live progress on stage if nothing is selected yet, and keep form unlocked for more queued jobs
+      if (!selectedEntry) {
+        onSelectEntry(null);
       }
+      await onJobsSubmitted();
+      setPresetNotice({
+        kind: "ok",
+        text: "Adicionado à fila! Você pode enviar outro vídeo ou acompanhar na aba Filas.",
+      });
+    } catch (err) {
+      setStageError(err instanceof Error ? err.message : "Não foi possível iniciar a geração.");
+    } finally {
+      setSubmitting(false);
     }
   };
 
@@ -482,9 +562,12 @@ export function StudioView({
   return (
     <div className="max-w-[1440px] mx-auto px-6 py-6 grid grid-cols-1 lg:grid-cols-[410px_1fr] gap-6 items-start">
       {/* Left column: Calm, node-free generation controls */}
-      <aside className="bg-white dark:bg-[#161920] border border-neutral-200 dark:border-[#232732] rounded-xl p-5 flex flex-col gap-5">
-        <div className="flex items-center justify-between gap-3 pb-3 border-b border-neutral-100 dark:border-[#20242E]">
-          <div className="text-xs text-neutral-500 dark:text-[#949BA8] flex items-center gap-2 min-w-0">
+      <aside className="border rounded-xl p-5 flex flex-col gap-5 h3-card">
+        <div
+          className="flex items-center justify-between gap-2 pb-3 border-b"
+          style={{ borderColor: "var(--h3-border)" }}
+        >
+          <div className="text-xs flex items-center gap-2 min-w-0" style={{ color: "var(--h3-text-muted)" }}>
             <span className="truncate">
               {status.bridgeMode === "direct"
                 ? `Servidor Python: ${status.engine === "h3" ? "MiniMax-H3" : "Demo"}`
@@ -493,23 +576,82 @@ export function StudioView({
                   : status.engine === "offline" ? "Motor desconectado" : "Motor local integrado (Demo)"}
             </span>
           </div>
-          <button
-            type="button"
-            onClick={onToggleTheme}
-            aria-label={theme === "dark" ? "Ativar tema claro" : "Ativar tema escuro"}
-            title={theme === "dark" ? "Ativar tema claro" : "Ativar tema escuro"}
-            className="p-2 rounded-lg text-neutral-500 hover:text-neutral-900 hover:bg-neutral-100 dark:text-[#949BA8] dark:hover:text-white dark:hover:bg-[#1E222C] transition-colors cursor-pointer shrink-0"
-          >
-            {theme === "dark" ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
-          </button>
+          <div className="flex items-center gap-1 shrink-0">
+            <button
+              type="button"
+              onClick={onOpenAppearance}
+              aria-label="Personalizar cores e zoom"
+              title="Personalizar cores e zoom"
+              className="p-2 rounded-lg transition-colors cursor-pointer hover:opacity-80"
+              style={{ color: "var(--h3-text-muted)" }}
+            >
+              <Palette className="w-4 h-4" />
+            </button>
+            <button
+              type="button"
+              onClick={onQuickToggleDark}
+              aria-label={isDark ? "Ativar tema claro" : "Ativar tema escuro"}
+              title={isDark ? "Ativar tema claro" : "Ativar tema escuro"}
+              className="p-2 rounded-lg transition-colors cursor-pointer hover:opacity-80"
+              style={{ color: "var(--h3-text-muted)" }}
+            >
+              {isDark ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
+            </button>
+          </div>
+        </div>
+
+        {/* Preset Export / Import (.txt) */}
+        <div className="flex flex-col gap-2">
+          <input
+            ref={txtImportRef}
+            type="file"
+            accept=".txt,text/plain"
+            className="hidden"
+            onChange={(e) => {
+              void handleImportTxt(e.target.files);
+              e.target.value = "";
+            }}
+          />
+          <div className="grid grid-cols-2 gap-2">
+            <button
+              type="button"
+              onClick={handleExportTxt}
+              className="inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg border text-xs font-medium h3-surface-alt cursor-pointer hover:opacity-90"
+              style={{ color: "var(--h3-text)" }}
+            >
+              <FileDown className="w-3.5 h-3.5" />
+              <span>Exportar .txt</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => txtImportRef.current?.click()}
+              className="inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg border text-xs font-medium h3-surface-alt cursor-pointer hover:opacity-90"
+              style={{ color: "var(--h3-text)" }}
+            >
+              <FileUp className="w-3.5 h-3.5" />
+              <span>Importar .txt</span>
+            </button>
+          </div>
+
+          {presetNotice && (
+            <p
+              className={`text-xs rounded-lg border px-3 py-2 leading-snug ${
+                presetNotice.kind === "ok"
+                  ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-400"
+                  : "border-red-500/40 bg-red-500/10 text-red-400"
+              }`}
+            >
+              {presetNotice.text}
+            </p>
+          )}
         </div>
 
         {/* Mode segmented control */}
         <div>
-          <span className="block text-xs font-medium text-neutral-500 dark:text-[#949BA8] mb-2">
+          <span className="block text-xs font-medium mb-2" style={{ color: "var(--h3-text-muted)" }}>
             Modo de criação
           </span>
-          <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-2 gap-1.5 p-1 bg-neutral-100 dark:bg-[#101218] border border-neutral-200 dark:border-[#232732] rounded-lg">
+          <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-2 gap-1.5 p-1 border rounded-lg h3-surface-alt">
             {(Object.keys(MODE_LABELS) as GenerationMode[]).map((key) => {
               const active = mode === key;
               return (
@@ -518,10 +660,9 @@ export function StudioView({
                   type="button"
                   onClick={() => handleModeChange(key)}
                   className={`px-3 py-2 text-xs font-medium rounded-md transition-colors duration-150 whitespace-nowrap shrink-0 cursor-pointer ${
-                    active
-                      ? "bg-[#5B7CFA] text-white"
-                      : "text-neutral-600 hover:text-neutral-900 dark:text-[#949BA8] dark:hover:text-white"
+                    active ? "h3-accent-btn" : ""
                   }`}
+                  style={!active ? { color: "var(--h3-text-muted)" } : undefined}
                 >
                   {MODE_LABELS[key]}
                 </button>
@@ -535,7 +676,8 @@ export function StudioView({
           <div className="flex items-center justify-between gap-2 mb-2">
             <label
               htmlFor="h3-prompt"
-              className="text-xs font-medium text-neutral-500 dark:text-[#949BA8]"
+              className="text-xs font-medium"
+              style={{ color: "var(--h3-text-muted)" }}
             >
               Descrição da cena
             </label>
@@ -544,25 +686,26 @@ export function StudioView({
                 <button
                   type="button"
                   onClick={() => setShowH3Builder((v) => !v)}
-                  className="inline-flex items-center gap-1 text-xs font-medium text-[#5B7CFA] hover:underline cursor-pointer"
+                  className="inline-flex items-center gap-1 text-xs font-medium hover:underline cursor-pointer"
+                  style={{ color: "var(--h3-accent)" }}
                 >
                   <Wand2 className="w-3 h-3" />
                   <span>{showH3Builder ? "Ocultar assistente H3" : "Assistente H3"}</span>
                 </button>
               )}
-              <span className="text-xs text-neutral-400 dark:text-[#6B7280] font-mono tabular-nums">
+              <span className="text-xs font-mono tabular-nums" style={{ color: "var(--h3-text-muted)" }}>
                 {prompt.length} caracteres
               </span>
             </div>
           </div>
 
           {showH3Builder && mode !== "image" && (
-            <div className="mb-3 rounded-lg border border-neutral-200 dark:border-[#262B37] bg-neutral-50 dark:bg-[#101218] p-3 flex flex-col gap-2.5">
-              <p className="text-[11px] leading-relaxed text-neutral-500 dark:text-[#949BA8]">
+            <div className="mb-3 rounded-lg border p-3 flex flex-col gap-2.5 h3-surface-alt">
+              <p className="text-[11px] leading-relaxed" style={{ color: "var(--h3-text-muted)" }}>
                 O MiniMax-H3 foi treinado com estrutura em inglês (<code className="text-[11px]">integrated_multimodal_description</code>) e falas dentro de <code className="text-[11px]">&lt;d&gt;[Portuguese] ...&lt;/d&gt;</code>.
               </p>
               <div className="grid grid-cols-2 gap-2">
-                <label className="block text-[11px] text-neutral-500 dark:text-[#949BA8]">
+                <label className="block text-[11px]" style={{ color: "var(--h3-text-muted)" }}>
                   Estilo (em inglês)
                   <input
                     type="text"
@@ -572,7 +715,7 @@ export function StudioView({
                     className={`${advancedInput} mt-1 text-xs py-1.5`}
                   />
                 </label>
-                <label className="block text-[11px] text-neutral-500 dark:text-[#949BA8]">
+                <label className="block text-[11px]" style={{ color: "var(--h3-text-muted)" }}>
                   Câmera
                   <select
                     value={h3Camera}
@@ -585,7 +728,7 @@ export function StudioView({
                   </select>
                 </label>
               </div>
-              <label className="block text-[11px] text-neutral-500 dark:text-[#949BA8]">
+              <label className="block text-[11px]" style={{ color: "var(--h3-text-muted)" }}>
                 Ação e ambiente da cena (descreva em inglês para máxima fidelidade)
                 <textarea
                   value={h3Action}
@@ -598,7 +741,7 @@ export function StudioView({
                 />
               </label>
               <div className="grid grid-cols-2 gap-2">
-                <label className="block text-[11px] text-neutral-500 dark:text-[#949BA8]">
+                <label className="block text-[11px]" style={{ color: "var(--h3-text-muted)" }}>
                   Idioma da fala
                   <select
                     value={h3SpeechLang}
@@ -611,7 +754,7 @@ export function StudioView({
                   </select>
                 </label>
                 {h3SpeechLang && (
-                  <label className="block text-[11px] text-neutral-500 dark:text-[#949BA8]">
+                  <label className="block text-[11px]" style={{ color: "var(--h3-text-muted)" }}>
                     Descrição da voz (em inglês)
                     <input
                       type="text"
@@ -624,7 +767,7 @@ export function StudioView({
                 )}
               </div>
               {h3SpeechLang && (
-                <label className="block text-[11px] text-neutral-500 dark:text-[#949BA8]">
+                <label className="block text-[11px]" style={{ color: "var(--h3-text-muted)" }}>
                   Fala exata (~10 palavras por linha no idioma selecionado)
                   <textarea
                     value={h3SpeechLines}
@@ -636,7 +779,7 @@ export function StudioView({
                 </label>
               )}
               <div className="grid grid-cols-2 gap-2">
-                <label className="block text-[11px] text-neutral-500 dark:text-[#949BA8]">
+                <label className="block text-[11px]" style={{ color: "var(--h3-text-muted)" }}>
                   Som ambiente (em inglês)
                   <input
                     type="text"
@@ -646,7 +789,7 @@ export function StudioView({
                     className={`${advancedInput} mt-1 text-xs py-1.5`}
                   />
                 </label>
-                <label className="block text-[11px] text-neutral-500 dark:text-[#949BA8]">
+                <label className="block text-[11px]" style={{ color: "var(--h3-text-muted)" }}>
                   Música de fundo (ou N/A)
                   <input
                     type="text"
@@ -676,7 +819,7 @@ export function StudioView({
                   });
                   setPrompt(built);
                 }}
-                className="self-start px-3 py-1.5 rounded-md bg-[#5B7CFA] hover:bg-[#4A6BE8] text-white text-xs font-medium transition-colors cursor-pointer"
+                className="self-start px-3 py-1.5 rounded-md h3-accent-btn text-xs font-medium transition-colors cursor-pointer"
               >
                 Aplicar formato H3 no prompt
               </button>
@@ -690,7 +833,7 @@ export function StudioView({
             placeholder={mode === "image"
               ? "Descreva a imagem, enquadramento, iluminação e lente…"
               : "Use o Assistente H3 acima ou escreva no schema oficial (integrated_multimodal_description / overall_soundscape / non_diegetic_music)…"}
-            className="w-full min-h-[144px] resize-y rounded-lg bg-neutral-50 dark:bg-[#101218] border border-neutral-200 dark:border-[#262B37] px-3.5 py-2.5 text-sm text-neutral-900 dark:text-[#E8EBEF] placeholder:text-neutral-400 dark:placeholder:text-[#646C7B] focus:outline-2 focus:outline-[#5B7CFA] focus:border-transparent"
+            className="w-full min-h-[144px] resize-y rounded-lg border px-3.5 py-2.5 text-sm h3-input"
           />
 
           {promptIssues.length > 0 && (
@@ -698,17 +841,17 @@ export function StudioView({
               {promptIssues.map((issue) => (
                 <div
                   key={issue.id}
-                  className="rounded-lg border border-amber-300/80 dark:border-amber-700/60 bg-amber-50/80 dark:bg-amber-950/25 px-3 py-2 text-xs text-amber-900 dark:text-amber-200 flex items-start justify-between gap-2"
+                  className="rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-300 flex items-start justify-between gap-2"
                 >
                   <div className="flex items-start gap-2 min-w-0">
-                    <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5 text-amber-600 dark:text-amber-400" />
+                    <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5 text-amber-400" />
                     <span className="leading-relaxed">{issue.message}</span>
                   </div>
                   {issue.applyFix && issue.fixLabel && (
                     <button
                       type="button"
                       onClick={() => setPrompt((curr) => issue.applyFix!(curr))}
-                      className="shrink-0 font-semibold text-amber-800 dark:text-amber-300 hover:underline cursor-pointer"
+                      className="shrink-0 font-semibold text-amber-200 hover:underline cursor-pointer"
                     >
                       {issue.fixLabel}
                     </button>
@@ -727,7 +870,8 @@ export function StudioView({
                   handleModeChange(starter.mode);
                   setPrompt(starter.prompt);
                 }}
-                className="text-xs text-neutral-500 hover:text-[#5B7CFA] dark:text-[#8E96A4] dark:hover:text-[#7E9AFF] underline underline-offset-4 decoration-neutral-300 dark:decoration-[#2E3442] transition-colors cursor-pointer"
+                className="text-xs underline underline-offset-4 transition-colors cursor-pointer hover:opacity-80"
+                style={{ color: "var(--h3-text-muted)", textDecorationColor: "var(--h3-border)" }}
               >
                 {starter.label}
               </button>
@@ -740,7 +884,7 @@ export function StudioView({
           <div className="flex flex-col gap-2.5 pt-1">
             <div className={!isStartFrameOnlyModel && useEndFrame ? "grid grid-cols-2 gap-3" : ""}>
               <div>
-                <span className="block text-xs font-medium text-neutral-500 dark:text-[#949BA8] mb-1.5">
+                <span className="block text-xs font-medium mb-1.5" style={{ color: "var(--h3-text-muted)" }}>
                   Quadro inicial (Start Frame)
                 </span>
                 <input
@@ -770,11 +914,8 @@ export function StudioView({
                     setDragTarget(null);
                     void handleFrameDrop("first", e.dataTransfer.files);
                   }}
-                  className={`relative h-28 rounded-lg border border-dashed flex flex-col items-center justify-center p-2 text-center cursor-pointer transition-colors ${
-                    dragTarget === "first"
-                      ? "border-[#5B7CFA] bg-[#5B7CFA]/10"
-                      : "border-neutral-300 dark:border-[#2D3342] bg-neutral-50 dark:bg-[#101218] hover:border-[#5B7CFA]/70"
-                  }`}
+                  className="relative h-28 rounded-lg border border-dashed flex flex-col items-center justify-center p-2 text-center cursor-pointer transition-colors h3-surface-alt"
+                  style={dragTarget === "first" ? { borderColor: "var(--h3-accent)" } : undefined}
                 >
                   {firstFrame ? (
                     <>
@@ -797,7 +938,7 @@ export function StudioView({
                       </button>
                     </>
                   ) : (
-                    <div className="flex flex-col items-center gap-1.5 text-xs text-neutral-500 dark:text-[#8E96A4]">
+                    <div className="flex flex-col items-center gap-1.5 text-xs" style={{ color: "var(--h3-text-muted)" }}>
                       <Upload className="w-4 h-4" />
                       <span>Enviar imagem inicial</span>
                     </div>
@@ -807,7 +948,7 @@ export function StudioView({
 
               {!isStartFrameOnlyModel && useEndFrame && (
                 <div>
-                  <span className="block text-xs font-medium text-neutral-500 dark:text-[#949BA8] mb-1.5">
+                  <span className="block text-xs font-medium mb-1.5" style={{ color: "var(--h3-text-muted)" }}>
                     Quadro final (End Frame)
                   </span>
                   <input
@@ -837,11 +978,8 @@ export function StudioView({
                       setDragTarget(null);
                       void handleFrameDrop("last", e.dataTransfer.files);
                     }}
-                    className={`relative h-28 rounded-lg border border-dashed flex flex-col items-center justify-center p-2 text-center cursor-pointer transition-colors ${
-                      dragTarget === "last"
-                        ? "border-[#5B7CFA] bg-[#5B7CFA]/10"
-                        : "border-neutral-300 dark:border-[#2D3342] bg-neutral-50 dark:bg-[#101218] hover:border-[#5B7CFA]/70"
-                    }`}
+                    className="relative h-28 rounded-lg border border-dashed flex flex-col items-center justify-center p-2 text-center cursor-pointer transition-colors h3-surface-alt"
+                    style={dragTarget === "last" ? { borderColor: "var(--h3-accent)" } : undefined}
                   >
                     {lastFrame ? (
                       <>
@@ -864,7 +1002,7 @@ export function StudioView({
                         </button>
                       </>
                     ) : (
-                      <div className="flex flex-col items-center gap-1.5 text-xs text-neutral-500 dark:text-[#8E96A4]">
+                      <div className="flex flex-col items-center gap-1.5 text-xs" style={{ color: "var(--h3-text-muted)" }}>
                         <Upload className="w-4 h-4" />
                         <span>Enviar imagem final</span>
                       </div>
@@ -875,11 +1013,11 @@ export function StudioView({
             </div>
 
             {isStartFrameOnlyModel ? (
-              <p className="text-[11px] text-neutral-500 dark:text-[#8E96A4]">
+              <p className="text-[11px]" style={{ color: "var(--h3-text-muted)" }}>
                 Modo apenas Start Frame ativo para este checkpoint (sem quadro final).
               </p>
             ) : (
-              <label className="inline-flex items-center gap-2 text-xs text-neutral-500 dark:text-[#949BA8] cursor-pointer self-start">
+              <label className="inline-flex items-center gap-2 text-xs cursor-pointer self-start" style={{ color: "var(--h3-text-muted)" }}>
                 <input
                   type="checkbox"
                   checked={useEndFrame}
@@ -888,7 +1026,8 @@ export function StudioView({
                     setUseEndFrame(checked);
                     if (!checked) setLastFrame(null);
                   }}
-                  className="rounded border-neutral-300 dark:border-[#343B4C] accent-[#5B7CFA] cursor-pointer"
+                  className="rounded cursor-pointer"
+                  style={{ accentColor: "var(--h3-accent)" }}
                 />
                 <span>Adicionar quadro final (End Frame · opcional)</span>
               </label>
@@ -899,7 +1038,7 @@ export function StudioView({
         {/* Ordered references for ref2va */}
         {mode === "ref2va" && (
           <div className="pt-1">
-            <span className="block text-xs font-medium text-neutral-500 dark:text-[#949BA8] mb-1.5">
+            <span className="block text-xs font-medium mb-1.5" style={{ color: "var(--h3-text-muted)" }}>
               Referências (a ordem define a prioridade)
             </span>
             <input
@@ -930,13 +1069,10 @@ export function StudioView({
                 setDragTarget(null);
                 void handleRefsDrop(e.dataTransfer.files);
               }}
-              className={`rounded-lg border border-dashed p-4 text-center cursor-pointer transition-colors ${
-                dragTarget === "refs"
-                  ? "border-[#5B7CFA] bg-[#5B7CFA]/10"
-                  : "border-neutral-300 dark:border-[#2D3342] bg-neutral-50 dark:bg-[#101218] hover:border-[#5B7CFA]/70"
-              }`}
+              className="rounded-lg border border-dashed p-4 text-center cursor-pointer transition-colors h3-surface-alt"
+              style={dragTarget === "refs" ? { borderColor: "var(--h3-accent)" } : undefined}
             >
-              <div className="flex items-center justify-center gap-2 text-xs text-neutral-500 dark:text-[#8E96A4]">
+              <div className="flex items-center justify-center gap-2 text-xs" style={{ color: "var(--h3-text-muted)" }}>
                 <Upload className="w-4 h-4" />
                 <span>Arraste ou clique: imagens, vídeo ou áudio</span>
               </div>
@@ -950,9 +1086,9 @@ export function StudioView({
                   return (
                     <li
                       key={`${item.name}-${idx}`}
-                      className="flex items-center gap-2.5 px-2.5 py-2 rounded-lg bg-neutral-50 dark:bg-[#101218] border border-neutral-200 dark:border-[#232732]"
+                      className="flex items-center gap-2.5 px-2.5 py-2 rounded-lg border h3-surface-alt"
                     >
-                      <span className="text-xs font-mono tabular-nums text-neutral-400 dark:text-[#6E7685] w-4">
+                      <span className="text-xs font-mono tabular-nums w-4" style={{ color: "var(--h3-text-muted)" }}>
                         {idx + 1}
                       </span>
                       {isImage ? (
@@ -963,11 +1099,11 @@ export function StudioView({
                           className="w-7 h-7 rounded object-cover shrink-0"
                         />
                       ) : isVideo ? (
-                        <Film className="w-4 h-4 text-neutral-400 shrink-0" />
+                        <Film className="w-4 h-4 shrink-0" style={{ color: "var(--h3-text-muted)" }} />
                       ) : (
-                        <Music className="w-4 h-4 text-neutral-400 shrink-0" />
+                        <Music className="w-4 h-4 shrink-0" style={{ color: "var(--h3-text-muted)" }} />
                       )}
-                      <span className="text-xs text-neutral-800 dark:text-[#DDE1E8] truncate flex-1">
+                      <span className="text-xs truncate flex-1" style={{ color: "var(--h3-text)" }}>
                         {item.name}
                       </span>
                       <div className="flex items-center gap-0.5 shrink-0">
@@ -976,7 +1112,8 @@ export function StudioView({
                           aria-label="Mover para cima"
                           disabled={idx === 0}
                           onClick={() => moveRef(idx, -1)}
-                          className="p-1 text-neutral-400 hover:text-neutral-900 dark:hover:text-white disabled:opacity-30 cursor-pointer"
+                          className="p-1 disabled:opacity-30 cursor-pointer"
+                          style={{ color: "var(--h3-text-muted)" }}
                         >
                           <ArrowUp className="w-3.5 h-3.5" />
                         </button>
@@ -985,7 +1122,8 @@ export function StudioView({
                           aria-label="Mover para baixo"
                           disabled={idx === refs.length - 1}
                           onClick={() => moveRef(idx, 1)}
-                          className="p-1 text-neutral-400 hover:text-neutral-900 dark:hover:text-white disabled:opacity-30 cursor-pointer"
+                          className="p-1 disabled:opacity-30 cursor-pointer"
+                          style={{ color: "var(--h3-text-muted)" }}
                         >
                           <ArrowDown className="w-3.5 h-3.5" />
                         </button>
@@ -993,7 +1131,8 @@ export function StudioView({
                           type="button"
                           aria-label="Remover referência"
                           onClick={() => removeRef(idx)}
-                          className="p-1 text-neutral-400 hover:text-red-500 cursor-pointer"
+                          className="p-1 hover:text-red-500 cursor-pointer"
+                          style={{ color: "var(--h3-text-muted)" }}
                         >
                           <X className="w-3.5 h-3.5" />
                         </button>
@@ -1012,11 +1151,12 @@ export function StudioView({
             <div className="flex items-center justify-between text-xs mb-2">
               <label
                 htmlFor="h3-duration"
-                className="font-medium text-neutral-500 dark:text-[#949BA8]"
+                className="font-medium"
+                style={{ color: "var(--h3-text-muted)" }}
               >
                 Duração do vídeo
               </label>
-              <span className="font-mono tabular-nums text-neutral-800 dark:text-[#DDE1E8]">
+              <span className="font-mono tabular-nums" style={{ color: "var(--h3-text)" }}>
                 {seconds}s · {snappedFrameCount} frames
               </span>
             </div>
@@ -1028,7 +1168,8 @@ export function StudioView({
               step={1}
               value={seconds}
               onChange={(e) => setSeconds(Number(e.target.value))}
-              className="w-full accent-[#5B7CFA] cursor-pointer"
+              className="w-full cursor-pointer"
+              style={{ accentColor: "var(--h3-accent)" }}
             />
           </div>
         )}
@@ -1038,11 +1179,12 @@ export function StudioView({
           <div className="flex items-center justify-between text-xs mb-2">
             <label
               htmlFor="h3-res"
-              className="font-medium text-neutral-500 dark:text-[#949BA8]"
+              className="font-medium"
+              style={{ color: "var(--h3-text-muted)" }}
             >
               Resolução
             </label>
-            <span className="font-mono tabular-nums text-neutral-400 dark:text-[#7B8392]">
+            <span className="font-mono tabular-nums" style={{ color: "var(--h3-text-muted)" }}>
               {resolvedPreviewDimensions}
             </span>
           </div>
@@ -1050,7 +1192,7 @@ export function StudioView({
             id="h3-res"
             value={resPreset}
             onChange={(e) => setResPreset(e.target.value as ResolutionPresetKey)}
-            className="w-full rounded-lg bg-neutral-50 dark:bg-[#101218] border border-neutral-200 dark:border-[#262B37] px-3 py-2 text-sm text-neutral-900 dark:text-[#E8EBEF] focus:outline-2 focus:outline-[#5B7CFA]"
+            className="w-full rounded-lg border px-3 py-2 text-sm h3-input"
           >
             {availablePresets.map((preset) => (
               <option key={preset.key} value={preset.key}>
@@ -1060,7 +1202,7 @@ export function StudioView({
           </select>
 
           {resPreset === "draft" && mode !== "image" && (
-            <p className="mt-1.5 text-[11px] leading-relaxed text-neutral-500 dark:text-[#8E96A4]">
+            <p className="mt-1.5 text-[11px] leading-relaxed" style={{ color: "var(--h3-text-muted)" }}>
               Rascunho 480×288 é mais rápido na T4, mas reduz detalhes e clareza da fala; para melhor fidelidade, use 640×352 (360p) ou 832×480 (480p).
             </p>
           )}
@@ -1074,7 +1216,7 @@ export function StudioView({
                 value={customWidth}
                 onChange={(e) => setCustomWidth(e.target.value)}
                 placeholder="Largura"
-                className="rounded-lg bg-neutral-50 dark:bg-[#101218] border border-neutral-200 dark:border-[#262B37] px-3 py-2 text-sm font-mono tabular-nums text-neutral-900 dark:text-[#E8EBEF]"
+                className="rounded-lg border px-3 py-2 text-sm font-mono tabular-nums h3-input"
               />
               <input
                 type="number"
@@ -1083,18 +1225,19 @@ export function StudioView({
                 value={customHeight}
                 onChange={(e) => setCustomHeight(e.target.value)}
                 placeholder="Altura"
-                className="rounded-lg bg-neutral-50 dark:bg-[#101218] border border-neutral-200 dark:border-[#262B37] px-3 py-2 text-sm font-mono tabular-nums text-neutral-900 dark:text-[#E8EBEF]"
+                className="rounded-lg border px-3 py-2 text-sm font-mono tabular-nums h3-input"
               />
             </div>
           )}
         </div>
 
         {/* Collapsible Advanced Settings */}
-        <div className="border-t border-neutral-100 dark:border-[#20242E] pt-3">
+        <div className="border-t pt-3" style={{ borderColor: "var(--h3-border)" }}>
           <button
             type="button"
             onClick={() => setShowAdvanced((v) => !v)}
-            className="w-full flex items-center justify-between text-xs font-medium text-neutral-500 hover:text-neutral-900 dark:text-[#949BA8] dark:hover:text-white cursor-pointer py-1"
+            className="w-full flex items-center justify-between text-xs font-medium cursor-pointer py-1 hover:opacity-80"
+            style={{ color: "var(--h3-text-muted)" }}
           >
             <span>Ajustes avançados</span>
             <ChevronDown
@@ -1110,7 +1253,8 @@ export function StudioView({
                 <div>
                   <label
                     htmlFor="h3-seed"
-                    className="block text-xs text-neutral-500 dark:text-[#949BA8] mb-1.5"
+                    className="block text-xs mb-1.5"
+                    style={{ color: "var(--h3-text-muted)" }}
                   >
                     Seed (-1 = aleatória)
                   </label>
@@ -1120,7 +1264,7 @@ export function StudioView({
                       type="number"
                       value={seed}
                       onChange={(e) => setSeed(e.target.value)}
-                      className="w-full rounded-lg bg-neutral-50 dark:bg-[#101218] border border-neutral-200 dark:border-[#262B37] px-2.5 py-2 text-sm font-mono tabular-nums text-neutral-900 dark:text-[#E8EBEF]"
+                      className="w-full rounded-lg border px-2.5 py-2 text-sm font-mono tabular-nums h3-input"
                     />
                     <button
                       type="button"
@@ -1128,7 +1272,8 @@ export function StudioView({
                       onClick={() =>
                         setSeed(String(Math.floor(Math.random() * 2147483647)))
                       }
-                      className="px-2.5 rounded-lg border border-neutral-200 dark:border-[#262B37] bg-neutral-50 dark:bg-[#101218] text-neutral-600 dark:text-[#949BA8] hover:text-neutral-900 dark:hover:text-white cursor-pointer shrink-0"
+                      className="px-2.5 rounded-lg border h3-surface-alt cursor-pointer shrink-0 hover:opacity-80"
+                      style={{ color: "var(--h3-text-muted)" }}
                     >
                       <Dices className="w-4 h-4" />
                     </button>
@@ -1138,7 +1283,8 @@ export function StudioView({
                 <div>
                   <label
                     htmlFor="h3-steps"
-                    className="block text-xs text-neutral-500 dark:text-[#949BA8] mb-1.5"
+                    className="block text-xs mb-1.5"
+                    style={{ color: "var(--h3-text-muted)" }}
                   >
                     Passos (vazio = padrão)
                   </label>
@@ -1152,45 +1298,72 @@ export function StudioView({
                     }
                     value={steps}
                     onChange={(e) => setSteps(e.target.value)}
-                    className="w-full rounded-lg bg-neutral-50 dark:bg-[#101218] border border-neutral-200 dark:border-[#262B37] px-2.5 py-2 text-sm font-mono tabular-nums text-neutral-900 dark:text-[#E8EBEF]"
+                    className="w-full rounded-lg border px-2.5 py-2 text-sm font-mono tabular-nums h3-input"
                   />
                 </div>
               </div>
 
               {status.engine === "h3" && (
                 <div className="grid grid-cols-2 gap-2.5">
-                  <label className={fieldLabel}>
+                  <label className={fieldLabel} style={{ color: "var(--h3-text-muted)" }}>
                     CFG {h3Video && "· fixo no H3"}
-                    <input className={`${advancedInput} mt-1.5`} type="number" min={0} max={30} step="0.1"
-                      value={h3Video ? "1" : guidance} onChange={(event) => setGuidance(event.target.value)}
-                      disabled={h3Video} placeholder="Padrão" />
+                    <input
+                      className={`${advancedInput} mt-1.5`}
+                      type="number"
+                      min={0}
+                      max={30}
+                      step="0.1"
+                      value={h3Video ? "1" : guidance}
+                      onChange={(event) => setGuidance(event.target.value)}
+                      disabled={h3Video}
+                      placeholder="Padrão"
+                    />
                   </label>
-                  {catalog && <label className={fieldLabel}>
-                    Amostras por envio
-                    <select className={`${advancedInput} mt-1.5`} value={samples} onChange={(event) => setSamples(Number(event.target.value))}>
-                      {[1, 2, 3, 4].map((amount) => <option key={amount}>{amount}</option>)}
-                    </select>
-                  </label>}
+                  {catalog && (
+                    <label className={fieldLabel} style={{ color: "var(--h3-text-muted)" }}>
+                      Amostras por envio
+                      <select
+                        className={`${advancedInput} mt-1.5`}
+                        value={samples}
+                        onChange={(event) => setSamples(Number(event.target.value))}
+                      >
+                        {[1, 2, 3, 4].map((amount) => <option key={amount}>{amount}</option>)}
+                      </select>
+                    </label>
+                  )}
                 </div>
               )}
 
               {h3Video && catalog && (
-                <section className="min-w-0 rounded-lg border border-neutral-200 dark:border-[#2A303E] p-3 flex flex-col gap-3">
+                <section className="min-w-0 rounded-lg border p-3 flex flex-col gap-3 h3-surface-alt">
                   <div className="flex items-center justify-between gap-2">
-                    <h3 className="text-xs font-semibold uppercase tracking-wider">Modelos e LoRAs</h3>
-                    <button type="button" onClick={() => void onRefreshCatalog()} className="inline-flex items-center gap-1 text-xs text-blue-700 dark:text-blue-300 hover:underline cursor-pointer">
+                    <h3 className="text-xs font-semibold uppercase tracking-wider" style={{ color: "var(--h3-text)" }}>
+                      Modelos e LoRAs
+                    </h3>
+                    <button
+                      type="button"
+                      onClick={() => void onRefreshCatalog()}
+                      className="inline-flex items-center gap-1 text-xs hover:underline cursor-pointer"
+                      style={{ color: "var(--h3-accent)" }}
+                    >
                       <RotateCcw className="w-3 h-3" /> Atualizar catálogo
                     </button>
                   </div>
-                  <label className={fieldLabel}>
+                  <label className={fieldLabel} style={{ color: "var(--h3-text-muted)" }}>
                     Checkpoint
-                    <select className={`${advancedInput} mt-1.5`} value={selectedModel?.id ?? ""} disabled={!compatibleModels.length}
-                      onChange={(event) => setModel(event.target.value)}>
-                      {!compatibleModels.length && <option value="">{catalog.models.length ? "Nenhum compatível" : "MiniMax-H3 padrão"}</option>}
+                    <select
+                      className={`${advancedInput} mt-1.5`}
+                      value={selectedModel?.id ?? ""}
+                      disabled={!compatibleModels.length}
+                      onChange={(event) => setModel(event.target.value)}
+                    >
+                      {!compatibleModels.length && (
+                        <option value="">{catalog.models.length ? "Nenhum compatível" : "MiniMax-H3 padrão"}</option>
+                      )}
                       {compatibleModels.map((item) => <option key={item.id} value={item.id}>{item.id}</option>)}
                     </select>
                   </label>
-                  <label className={fieldLabel}>
+                  <label className={fieldLabel} style={{ color: "var(--h3-text-muted)" }}>
                     Sampler
                     <select
                       className={`${advancedInput} mt-1.5`}
@@ -1209,15 +1382,31 @@ export function StudioView({
                     </select>
                   </label>
                   <div className="grid grid-cols-2 gap-2.5">
-                    <label className={fieldLabel}>
+                    <label className={fieldLabel} style={{ color: "var(--h3-text-muted)" }}>
                       Shift de vídeo
-                      <input className={`${advancedInput} mt-1.5`} type="number" min="0.1" max="100" step="0.1" placeholder="12.0"
-                        value={videoShift} onChange={(event) => setVideoShift(event.target.value)} />
+                      <input
+                        className={`${advancedInput} mt-1.5`}
+                        type="number"
+                        min="0.1"
+                        max="100"
+                        step="0.1"
+                        placeholder="12.0"
+                        value={videoShift}
+                        onChange={(event) => setVideoShift(event.target.value)}
+                      />
                     </label>
-                    <label className={fieldLabel}>
+                    <label className={fieldLabel} style={{ color: "var(--h3-text-muted)" }}>
                       Shift de áudio
-                      <input className={`${advancedInput} mt-1.5`} type="number" min="0.1" max="100" step="0.1" placeholder="Padrão do modelo"
-                        value={audioShift} onChange={(event) => setAudioShift(event.target.value)} />
+                      <input
+                        className={`${advancedInput} mt-1.5`}
+                        type="number"
+                        min="0.1"
+                        max="100"
+                        step="0.1"
+                        placeholder="Padrão do modelo"
+                        value={audioShift}
+                        onChange={(event) => setAudioShift(event.target.value)}
+                      />
                     </label>
                   </div>
                   <datalist id="h3-lora-catalog">
@@ -1225,25 +1414,63 @@ export function StudioView({
                   </datalist>
                   {loras.map((item, index) => (
                     <div key={index} className="grid grid-cols-[minmax(0,1fr)_66px_auto] gap-1.5 items-end">
-                      <label className={fieldLabel}>
+                      <label className={fieldLabel} style={{ color: "var(--h3-text-muted)" }}>
                         LoRA {index + 1}
-                        <input className={`${advancedInput} mt-1.5`} list="h3-lora-catalog" placeholder="Escolha ou informe um LoRA"
-                          value={item.source} onChange={(event) => setLoras((items) => items.map((option, position) => position === index ? { ...option, source: event.target.value } : option))} />
+                        <input
+                          className={`${advancedInput} mt-1.5`}
+                          list="h3-lora-catalog"
+                          placeholder="Escolha ou informe um LoRA"
+                          value={item.source}
+                          onChange={(event) =>
+                            setLoras((items) =>
+                              items.map((option, position) =>
+                                position === index ? { ...option, source: event.target.value } : option
+                              )
+                            )
+                          }
+                        />
                       </label>
-                      <label className={fieldLabel}>
+                      <label className={fieldLabel} style={{ color: "var(--h3-text-muted)" }}>
                         Força
-                        <input className={`${advancedInput} mt-1.5`} type="number" min="0" max="2" step="0.05" value={item.scale}
-                          onChange={(event) => setLoras((items) => items.map((option, position) => position === index ? { ...option, scale: Number(event.target.value) } : option))} />
+                        <input
+                          className={`${advancedInput} mt-1.5`}
+                          type="number"
+                          min="0"
+                          max="2"
+                          step="0.05"
+                          value={item.scale}
+                          onChange={(event) =>
+                            setLoras((items) =>
+                              items.map((option, position) =>
+                                position === index ? { ...option, scale: Number(event.target.value) } : option
+                              )
+                            )
+                          }
+                        />
                       </label>
-                      <button type="button" aria-label={`Remover LoRA ${index + 1}`} onClick={() => setLoras((items) => items.filter((_, position) => position !== index))}
-                        className="mb-1.5 h-9 px-2 hover:text-red-500 cursor-pointer"><X className="w-4 h-4" /></button>
+                      <button
+                        type="button"
+                        aria-label={`Remover LoRA ${index + 1}`}
+                        onClick={() => setLoras((items) => items.filter((_, position) => position !== index))}
+                        className="mb-1.5 h-9 px-2 hover:text-red-500 cursor-pointer"
+                        style={{ color: "var(--h3-text-muted)" }}
+                      >
+                        <X className="w-4 h-4" />
+                      </button>
                     </div>
                   ))}
-                  <button type="button" disabled={loras.length >= 4} onClick={() => setLoras((items) => [...items, { source: "", scale: 1 }])}
-                    className="self-start text-xs font-semibold text-blue-700 dark:text-blue-300 hover:underline disabled:opacity-50 cursor-pointer">
+                  <button
+                    type="button"
+                    disabled={loras.length >= 4}
+                    onClick={() => setLoras((items) => [...items, { source: "", scale: 1 }])}
+                    className="self-start text-xs font-semibold hover:underline disabled:opacity-50 cursor-pointer"
+                    style={{ color: "var(--h3-accent)" }}
+                  >
                     + Adicionar LoRA
                   </button>
-                  <p className="break-words text-xs text-neutral-500 dark:text-[#949BA8]">Use um LoRA do catálogo, informe <code>autor/repo::arquivo.safetensors</code> ou cole uma URL .safetensors do Hugging Face.</p>
+                  <p className="break-words text-xs" style={{ color: "var(--h3-text-muted)" }}>
+                    Use um LoRA do catálogo, informe <code>autor/repo::arquivo.safetensors</code> ou cole uma URL .safetensors do Hugging Face.
+                  </p>
                 </section>
               )}
             </div>
@@ -1251,9 +1478,9 @@ export function StudioView({
         </div>
 
         {hasTurboConflict && (
-          <div className="rounded-lg border border-amber-300 dark:border-amber-700/70 bg-amber-50 dark:bg-amber-950/30 p-3 text-xs text-amber-900 dark:text-amber-200 flex flex-col gap-2">
+          <div className="rounded-lg border border-amber-500/40 bg-amber-500/10 p-3 text-xs text-amber-300 flex flex-col gap-2">
             <div className="flex items-start gap-2">
-              <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-amber-600 dark:text-amber-400" />
+              <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-amber-400" />
               <p className="leading-relaxed">
                 <strong>Conflito Turbo detectado:</strong> o checkpoint <code>{selectedModel?.id}</code> já possui destilação Turbo embutida. Empilhar LoRA Turbo/LightX2V junto distorce o vídeo e deixa a fala incompreensível.
               </p>
@@ -1272,22 +1499,56 @@ export function StudioView({
           type="button"
           disabled={submitting}
           onClick={status.engine === "offline" ? onOpenMotor : () => void handleGenerate()}
-          className="w-full py-3 px-4 rounded-xl bg-[#5B7CFA] hover:bg-[#4A6BE8] disabled:opacity-60 disabled:cursor-wait text-white text-sm font-semibold transition-colors duration-150 cursor-pointer"
+          className="w-full py-3 px-4 rounded-xl h3-accent-btn disabled:opacity-60 disabled:cursor-wait text-sm font-semibold transition-all duration-150 cursor-pointer"
         >
-          {status.engine === "offline" ? "Conectar motor GPU" : submitting
-            ? "Gerando…"
-            : mode === "image"
-              ? "Gerar imagem"
-              : "Gerar vídeo"}
+          {status.engine === "offline"
+            ? "Conectar motor GPU"
+            : submitting
+              ? "Enviando para fila…"
+              : activeCount > 0
+                ? mode === "image"
+                  ? "Adicionar imagem à fila"
+                  : "Adicionar vídeo à fila"
+                : mode === "image"
+                  ? "Gerar imagem"
+                  : "Gerar vídeo"}
         </button>
       </aside>
 
-      {/* Right column: Serene stage + recent history strip */}
+      {/* Right column: Stage + recent history strip */}
       <section className="flex flex-col gap-6 min-w-0">
         {/* Stage */}
-        <div className="bg-white dark:bg-[#161920] border border-neutral-200 dark:border-[#232732] rounded-xl p-6 min-h-[440px] flex flex-col justify-center">
+        <div className="border rounded-xl p-6 min-h-[440px] flex flex-col justify-center gap-4 h3-card">
+          {/* Compact live queue strip when user is viewing a video while another job is running */}
+          {activeStageJob && selectedEntry && (
+            <div className="rounded-lg border px-4 py-2.5 flex flex-wrap items-center justify-between gap-3 h3-surface-alt">
+              <div className="flex items-center gap-3 min-w-0 flex-1">
+                <span className="text-xs font-medium truncate" style={{ color: "var(--h3-text)" }}>
+                  {activeStageJob.status === "running"
+                    ? `${activeStageJob.message || "Gerando…"} (${Math.round(activeStageJob.progress * 100)}%)`
+                    : `Na fila · ${queuedJobs.length} aguardando`}
+                </span>
+                <div className="w-28 h-1.5 rounded-full overflow-hidden h3-progress-track shrink-0 hidden sm:block">
+                  <div
+                    className="h-full rounded-full h3-progress-fill transition-all duration-300"
+                    style={{ width: `${Math.max(8, Math.round(activeStageJob.progress * 100))}%` }}
+                  />
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={onOpenQueue}
+                className="inline-flex items-center gap-1.5 text-xs font-semibold hover:underline cursor-pointer shrink-0"
+                style={{ color: "var(--h3-accent)" }}
+              >
+                <Layers className="w-3.5 h-3.5" />
+                <span>Ver fila ({activeCount})</span>
+              </button>
+            </div>
+          )}
+
           {stageError ? (
-            <div className="max-w-lg mx-auto w-full rounded-lg border border-red-300 dark:border-red-900/60 bg-red-50 dark:bg-red-950/25 p-5 text-sm text-red-700 dark:text-red-300">
+            <div className="max-w-lg mx-auto w-full rounded-lg border border-red-500/40 bg-red-500/10 p-5 text-sm text-red-400">
               <p className="font-semibold mb-1">Não foi possível concluir a geração</p>
               <p className="text-xs leading-relaxed whitespace-pre-wrap opacity-90">
                 {stageError}
@@ -1295,39 +1556,51 @@ export function StudioView({
               <button
                 type="button"
                 onClick={() => setStageError(null)}
-                className="mt-3 px-3 py-1.5 text-xs font-medium rounded-md border border-red-300 dark:border-red-800 hover:bg-red-100 dark:hover:bg-red-900/40 cursor-pointer"
+                className="mt-3 px-3 py-1.5 text-xs font-medium rounded-md border border-red-500/40 hover:bg-red-500/15 cursor-pointer"
               >
                 Dispensar aviso
               </button>
             </div>
-          ) : activeJob ? (
+          ) : activeStageJob && !selectedEntry ? (
             <div className="max-w-md mx-auto w-full flex flex-col items-center text-center gap-4">
-              <p className="text-sm font-medium text-neutral-800 dark:text-[#E8EBEF]">
-                {activeJob.status === "queued"
-                  ? activeJob.queue_position
-                    ? `Na fila · posição ${activeJob.queue_position}`
+              <p className="text-sm font-medium" style={{ color: "var(--h3-text)" }}>
+                {activeStageJob.status === "queued"
+                  ? activeStageJob.queue_position
+                    ? `Na fila · posição ${activeStageJob.queue_position}`
                     : "Preparando geração…"
-                  : activeJob.message || "Gerando…"}
+                  : activeStageJob.message || "Gerando…"}
               </p>
-              <div className="w-full h-2 rounded-full bg-neutral-200 dark:bg-[#232732] overflow-hidden">
-                {activeJob.progress < 0.06 ? (
-                  <div className="h-full w-1/3 rounded-full bg-[#5B7CFA] animate-h3-indeterminate" />
+              <div className="w-full h-2.5 rounded-full overflow-hidden h3-progress-track">
+                {activeStageJob.progress < 0.06 ? (
+                  <div className="h-full w-1/3 rounded-full h3-progress-fill animate-h3-indeterminate" />
                 ) : (
                   <div
-                    className="h-full rounded-full bg-[#5B7CFA] transition-all duration-300"
-                    style={{ width: `${Math.round(activeJob.progress * 100)}%` }}
+                    className="h-full rounded-full h3-progress-fill transition-all duration-300"
+                    style={{ width: `${Math.round(activeStageJob.progress * 100)}%` }}
                   />
                 )}
               </div>
-              <div className="flex items-center gap-3 text-xs font-mono tabular-nums text-neutral-500 dark:text-[#8E96A4]">
-                <span>{Math.round(activeJob.progress * 100)}%</span>
-                {activeJob.status === "running" && (
+              <div
+                className="flex items-center gap-3 text-xs font-mono tabular-nums"
+                style={{ color: "var(--h3-text-muted)" }}
+              >
+                <span>{Math.round(activeStageJob.progress * 100)}%</span>
+                {activeStageJob.status === "running" && (
                   <>
                     <span aria-hidden="true">·</span>
                     <span>decorrido {formatDuration(elapsedSeconds)}</span>
                   </>
                 )}
               </div>
+              <button
+                type="button"
+                onClick={onOpenQueue}
+                className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg border text-xs font-medium h3-surface-alt cursor-pointer"
+                style={{ color: "var(--h3-text)" }}
+              >
+                <Layers className="w-3.5 h-3.5" />
+                <span>Acompanhar na aba Filas ({activeCount})</span>
+              </button>
             </div>
           ) : selectedEntry ? (
             <div className="flex flex-col gap-5">
@@ -1353,12 +1626,18 @@ export function StudioView({
               </div>
 
               <div className="flex flex-col gap-3">
-                <p className="text-sm text-neutral-800 dark:text-[#E8EBEF] leading-relaxed whitespace-pre-wrap">
+                <p className="text-sm leading-relaxed whitespace-pre-wrap" style={{ color: "var(--h3-text)" }}>
                   {selectedEntry.params.prompt}
                 </p>
 
-                <div className="flex flex-wrap items-center justify-between gap-4 pt-3 border-t border-neutral-100 dark:border-[#222631]">
-                  <div className="flex flex-wrap items-center gap-2 text-xs text-neutral-500 dark:text-[#8E96A4] font-mono tabular-nums">
+                <div
+                  className="flex flex-wrap items-center justify-between gap-4 pt-3 border-t"
+                  style={{ borderColor: "var(--h3-border)" }}
+                >
+                  <div
+                    className="flex flex-wrap items-center gap-2 text-xs font-mono tabular-nums"
+                    style={{ color: "var(--h3-text-muted)" }}
+                  >
                     <span>{MODE_LABELS[selectedEntry.params.mode] || selectedEntry.params.mode}</span>
                     {selectedEntry.params.width && selectedEntry.params.height && (
                       <>
@@ -1388,7 +1667,8 @@ export function StudioView({
                     <a
                       href={outputUrl(selectedEntry, true)}
                       download={selectedEntry.file}
-                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium bg-neutral-100 hover:bg-neutral-200 dark:bg-[#1E222B] dark:hover:bg-[#262B36] text-neutral-800 dark:text-[#E8EBEF] transition-colors whitespace-nowrap shrink-0"
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border text-xs font-medium h3-surface-alt transition-colors whitespace-nowrap shrink-0"
+                      style={{ color: "var(--h3-text)" }}
                     >
                       <Download className="w-3.5 h-3.5" />
                       <span>Baixar</span>
@@ -1396,17 +1676,29 @@ export function StudioView({
 
                     <button
                       type="button"
-                      onClick={() => handleReuseEntry(selectedEntry)}
-                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium bg-neutral-100 hover:bg-neutral-200 dark:bg-[#1E222B] dark:hover:bg-[#262B36] text-neutral-800 dark:text-[#E8EBEF] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                      onClick={() => handleReuseJobParams(selectedEntry.params)}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border text-xs font-medium h3-surface-alt transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                      style={{ color: "var(--h3-text)" }}
                     >
                       <RotateCcw className="w-3.5 h-3.5" />
-                      <span>Reusar ajustes</span>
+                      <span>Reusar config</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => downloadPresetTxt(presetFromJobParams(selectedEntry.params), selectedEntry.id)}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border text-xs font-medium h3-surface-alt transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                      style={{ color: "var(--h3-text)" }}
+                    >
+                      <FileDown className="w-3.5 h-3.5" />
+                      <span>.txt</span>
                     </button>
 
                     <button
                       type="button"
                       onClick={() => void handleCopyPrompt(selectedEntry.params.prompt)}
-                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium bg-neutral-100 hover:bg-neutral-200 dark:bg-[#1E222B] dark:hover:bg-[#262B36] text-neutral-800 dark:text-[#E8EBEF] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border text-xs font-medium h3-surface-alt transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                      style={{ color: "var(--h3-text)" }}
                     >
                       {copiedPrompt ? (
                         <Check className="w-3.5 h-3.5 text-emerald-500" />
@@ -1428,7 +1720,8 @@ export function StudioView({
                         <button
                           type="button"
                           onClick={() => setConfirmDeleteId(null)}
-                          className="px-2.5 py-1.5 rounded-lg text-xs font-medium text-neutral-500 hover:text-neutral-900 dark:hover:text-white cursor-pointer"
+                          className="px-2.5 py-1.5 rounded-lg text-xs font-medium cursor-pointer"
+                          style={{ color: "var(--h3-text-muted)" }}
                         >
                           Cancelar
                         </button>
@@ -1437,7 +1730,8 @@ export function StudioView({
                       <button
                         type="button"
                         onClick={() => setConfirmDeleteId(selectedEntry.id)}
-                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium text-neutral-500 hover:text-red-600 dark:text-[#949BA8] dark:hover:text-red-400 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium hover:text-red-500 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                        style={{ color: "var(--h3-text-muted)" }}
                       >
                         <Trash2 className="w-3.5 h-3.5" />
                         <span>Apagar</span>
@@ -1449,18 +1743,21 @@ export function StudioView({
             </div>
           ) : (
             <div className="max-w-md mx-auto text-center flex flex-col items-center gap-3 py-10">
-              <div className="w-12 h-12 rounded-xl border border-neutral-200 dark:border-[#262B37] bg-neutral-50 dark:bg-[#101218] flex items-center justify-center text-neutral-400 dark:text-[#7C8494]">
+              <div
+                className="w-12 h-12 rounded-xl border flex items-center justify-center h3-surface-alt"
+                style={{ color: "var(--h3-text-muted)" }}
+              >
                 {mode === "image" ? (
                   <ImageIcon className="w-5 h-5" />
                 ) : (
                   <Film className="w-5 h-5" />
                 )}
               </div>
-              <h2 className="font-display text-lg font-semibold text-neutral-900 dark:text-[#F1F3F6] text-balance">
+              <h2 className="font-display text-lg font-semibold text-balance" style={{ color: "var(--h3-text)" }}>
                 Espaço limpo para criar sem nós
               </h2>
-              <p className="text-sm text-neutral-500 dark:text-[#8E96A4] leading-relaxed">
-                Escolha um modo ao lado, escreva sua cena em linguagem natural e acompanhe a geração aqui no palco.
+              <p className="text-sm leading-relaxed" style={{ color: "var(--h3-text-muted)" }}>
+                Escolha um modo ao lado, escreva sua cena em linguagem natural e acompanhe a geração aqui no palco ou na aba Filas.
               </p>
               <button
                 type="button"
@@ -1469,7 +1766,8 @@ export function StudioView({
                   handleModeChange(first.mode);
                   setPrompt(first.prompt);
                 }}
-                className="mt-2 px-4 py-2 rounded-lg text-xs font-medium border border-neutral-200 dark:border-[#282D3A] hover:border-[#5B7CFA] text-neutral-700 dark:text-[#DDE1E8] transition-colors cursor-pointer"
+                className="mt-2 px-4 py-2 rounded-lg text-xs font-medium border h3-surface-alt transition-colors cursor-pointer"
+                style={{ color: "var(--h3-text)" }}
               >
                 Carregar exemplo no prompt
               </button>
@@ -1478,16 +1776,17 @@ export function StudioView({
         </div>
 
         {/* Recent history strip */}
-        <div className="bg-white dark:bg-[#161920] border border-neutral-200 dark:border-[#232732] rounded-xl p-5">
+        <div className="border rounded-xl p-5 h3-card">
           <div className="flex items-center justify-between gap-4 mb-4">
-            <h3 className="font-display text-sm font-semibold text-neutral-900 dark:text-[#F1F3F6]">
+            <h3 className="font-display text-sm font-semibold" style={{ color: "var(--h3-text)" }}>
               Criações recentes
             </h3>
             {history.length > 0 && (
               <button
                 type="button"
                 onClick={onOpenGallery}
-                className="text-xs font-medium text-[#5B7CFA] hover:underline underline-offset-4 cursor-pointer"
+                className="text-xs font-medium hover:underline underline-offset-4 cursor-pointer"
+                style={{ color: "var(--h3-accent)" }}
               >
                 Ver galeria completa ({history.length})
               </button>
@@ -1495,7 +1794,7 @@ export function StudioView({
           </div>
 
           {recentItems.length === 0 ? (
-            <p className="text-xs text-neutral-500 dark:text-[#8E96A4] py-4">
+            <p className="text-xs py-4" style={{ color: "var(--h3-text-muted)" }}>
               Nenhuma geração salva ainda. Seus vídeos e imagens aparecerão aqui automaticamente.
             </p>
           ) : (
@@ -1510,11 +1809,10 @@ export function StudioView({
                       setStageError(null);
                       onSelectEntry(item);
                     }}
-                    className={`group text-left rounded-lg overflow-hidden border transition-colors cursor-pointer bg-neutral-50 dark:bg-[#101218] ${
-                      isSelected
-                        ? "border-[#5B7CFA]"
-                        : "border-neutral-200 dark:border-[#232732] hover:border-neutral-400 dark:hover:border-[#3A4154]"
-                    }`}
+                    className="group text-left rounded-lg overflow-hidden border transition-colors cursor-pointer h3-surface-alt"
+                    style={{
+                      borderColor: isSelected ? "var(--h3-accent)" : "var(--h3-border)",
+                    }}
                   >
                     <div className="aspect-video bg-neutral-950 overflow-hidden">
                       {item.kind === "video" ? (
@@ -1534,10 +1832,13 @@ export function StudioView({
                       )}
                     </div>
                     <div className="p-2.5">
-                      <p className="text-xs text-neutral-800 dark:text-[#DDE1E8] truncate">
+                      <p className="text-xs truncate" style={{ color: "var(--h3-text)" }}>
                         {item.params.prompt}
                       </p>
-                      <p className="text-[11px] text-neutral-500 dark:text-[#7D8594] font-mono tabular-nums mt-0.5 truncate">
+                      <p
+                        className="text-[11px] font-mono tabular-nums mt-0.5 truncate"
+                        style={{ color: "var(--h3-text-muted)" }}
+                      >
                         {MODE_LABELS[item.params.mode]} · {formatTimestamp(item.created)}
                       </p>
                     </div>

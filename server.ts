@@ -86,7 +86,7 @@ interface RefFileRecord {
 
 interface InternalJob {
   id: string;
-  status: "queued" | "running" | "done" | "error";
+  status: "queued" | "running" | "done" | "error" | "cancelled";
   progress: number;
   message: string;
   error?: string;
@@ -344,7 +344,7 @@ async function processQueue(): Promise<void> {
   const nextId = JOB_QUEUE.shift();
   if (!nextId) return;
   const job = JOBS.get(nextId);
-  if (!job) {
+  if (!job || job.status === "cancelled") {
     void processQueue();
     return;
   }
@@ -387,7 +387,8 @@ async function processQueue(): Promise<void> {
 function publicJob(job: InternalJob) {
   let queuePosition: number | null = null;
   if (job.status === "queued") {
-    const idx = JOB_QUEUE.indexOf(job.id);
+    const waitingIds = JOB_QUEUE.filter((id) => JOBS.get(id)?.status === "queued");
+    const idx = waitingIds.indexOf(job.id);
     queuePosition = idx >= 0 ? idx + 1 : 1;
   }
   return {
@@ -399,9 +400,23 @@ function publicJob(job: InternalJob) {
     result: job.result,
     created: job.created,
     started: job.started,
+    finished: job.finished,
     params: job.params,
     queue_position: queuePosition,
   };
+}
+
+function listPublicJobs() {
+  const all = Array.from(JOBS.values());
+  const running = all.filter((j) => j.status === "running");
+  const queued = all
+    .filter((j) => j.status === "queued")
+    .sort((a, b) => a.created - b.created);
+  const finished = all
+    .filter((j) => j.status === "done" || j.status === "error" || j.status === "cancelled")
+    .sort((a, b) => (b.finished ?? b.created) - (a.finished ?? a.created))
+    .slice(0, 40);
+  return [...running, ...queued, ...finished].map(publicJob);
 }
 
 function normalizeBaseUrl(rawUrl: string): string {
@@ -652,7 +667,27 @@ async function createServer() {
     res.json({ ok: true });
   });
 
-  // Job polling
+  // Jobs queue listing, polling, and cancellation
+  app.get("/api/jobs", async (_req: Request, res: Response) => {
+    if (bridgeState.mode === "remote" && bridgeState.remoteUrl) {
+      try {
+        const r = await fetchRemote(
+          bridgeState.remoteUrl,
+          bridgeState.remoteToken,
+          "/api/jobs"
+        );
+        const data = await r.json();
+        res.status(r.status).json(data);
+        return;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        res.status(502).json({ error: msg });
+        return;
+      }
+    }
+    res.json(listPublicJobs());
+  });
+
   app.get("/api/jobs/:id", async (req: Request, res: Response) => {
     const id = String(req.params.id || "");
     if (!/^[a-f0-9]+$/i.test(id)) {
@@ -683,6 +718,51 @@ async function createServer() {
       return;
     }
     res.json(publicJob(job));
+  });
+
+  app.delete("/api/jobs/:id", async (req: Request, res: Response) => {
+    const id = String(req.params.id || "");
+    if (!/^[a-f0-9]+$/i.test(id)) {
+      res.status(400).json({ error: "ID inválido." });
+      return;
+    }
+
+    if (bridgeState.mode === "remote" && bridgeState.remoteUrl) {
+      try {
+        const r = await fetchRemote(
+          bridgeState.remoteUrl,
+          bridgeState.remoteToken,
+          `/api/jobs/${id}`,
+          { method: "DELETE" }
+        );
+        const data = await r.json();
+        res.status(r.status).json(data);
+        return;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        res.status(502).json({ error: msg });
+        return;
+      }
+    }
+
+    const job = JOBS.get(id);
+    if (!job) {
+      res.status(404).json({ error: "Job não encontrado." });
+      return;
+    }
+    if (job.status === "running") {
+      res.status(409).json({ error: "Esta geração já está em execução e não pode ser removida." });
+      return;
+    }
+    if (job.status === "queued") {
+      job.status = "cancelled";
+      job.message = "cancelado";
+      job.finished = Date.now() / 1000;
+      res.json({ ok: true, cancelled: true, job: publicJob(job) });
+      return;
+    }
+    JOBS.delete(id);
+    res.json({ ok: true, removed: true });
   });
 
   // Generate endpoint
@@ -721,6 +801,12 @@ async function createServer() {
         guidance?: number | null;
         lora?: string | null;
         lora_scale?: number | null;
+        loras?: Array<{ source: string; scale: number }>;
+        model?: string | null;
+        sampler?: string | null;
+        samples?: number | null;
+        video_shift?: number | null;
+        audio_shift?: number | null;
         image?: { name?: string; data: string };
         last_image?: { name?: string; data: string };
         refs?: Array<{ name?: string; type?: string; data: string }>;
@@ -794,8 +880,14 @@ async function createServer() {
           guidance: body.guidance ?? null,
           lora: body.lora?.trim() || null,
           lora_scale: body.lora_scale ?? null,
+          ...(Array.isArray(body.loras) ? { loras: body.loras } : {}),
+          ...(body.model ? { model: body.model } : {}),
+          ...(body.sampler ? { sampler: body.sampler } : {}),
+          ...(typeof body.samples === "number" ? { samples: body.samples } : {}),
+          ...(typeof body.video_shift === "number" ? { video_shift: body.video_shift } : {}),
+          ...(typeof body.audio_shift === "number" ? { audio_shift: body.audio_shift } : {}),
           uploads: uploadNames,
-        },
+        } as JobParams,
         files,
       };
 

@@ -42,7 +42,7 @@ export interface JobParams {
 
 export interface JobStatus {
   id: string;
-  status: "queued" | "running" | "done" | "error";
+  status: "queued" | "running" | "done" | "error" | "cancelled";
   progress: number;
   message: string;
   error?: string;
@@ -52,6 +52,7 @@ export interface JobStatus {
   };
   created: number;
   started?: number;
+  finished?: number;
   params: JobParams;
   queue_position: number | null;
 }
@@ -99,4 +100,57 @@ export interface PythonKitFile {
   title: string;
   summary: string;
   content: string;
+}
+
+export interface PresetConfig {
+  mode: GenerationMode;
+  prompt: string;
+  seconds: number;
+  resPreset: ResolutionPresetKey;
+  customWidth: string;
+  customHeight: string;
+  seed: string;
+  steps: string;
+  guidance: string;
+  model: string;
+  sampler: string;
+  samples: number;
+  videoShift: string;
+  audioShift: string;
+  useEndFrame: boolean;
+  loras: LoraOption[];
+}
+
+export type SurfaceStyle = "solid" | "glass" | "glossy";
+
+export interface ThemePalette {
+  bg: string;
+  surface: string;
+  surfaceAlt: string;
+  headerBg: string;
+  border: string;
+  text: string;
+  textMuted: string;
+  accent: string;
+  accentText: string;
+  progressTrack: string;
+  progressFill: string;
+}
+
+export interface ThemePreset {
+  id: string;
+  name: string;
+  description: string;
+  isDark: boolean;
+  surfaceStyle: SurfaceStyle;
+  palette: ThemePalette;
+}
+
+export interface AppearanceSettings {
+  presetId: string;
+  isDark: boolean;
+  surfaceStyle: SurfaceStyle;
+  palette: ThemePalette;
+  screenZoom: number;
+  fontZoom: number;
 }

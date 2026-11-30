@@ -1,6 +1,37 @@
 import type { EngineStatus, HistoryEntry } from "../types";
 
-let connection: { origin: string; token: string } | null = null;
+const SESSION_CONN_KEY = "h3_studio_conn_session";
+const ORIGIN_STORAGE_KEY = "h3_studio_remote_origin";
+
+interface StoredConnection {
+  origin: string;
+  token: string;
+}
+
+function loadInitialConnection(): StoredConnection | null {
+  try {
+    const rawSession = sessionStorage.getItem(SESSION_CONN_KEY);
+    if (rawSession) {
+      const parsed = JSON.parse(rawSession) as Partial<StoredConnection>;
+      if (parsed && typeof parsed.origin === "string" && parsed.origin) {
+        return { origin: parsed.origin, token: typeof parsed.token === "string" ? parsed.token : "" };
+      }
+    }
+  } catch {
+    // Ignore storage read errors
+  }
+  try {
+    const savedOrigin = localStorage.getItem(ORIGIN_STORAGE_KEY);
+    if (savedOrigin) {
+      return { origin: savedOrigin, token: "" };
+    }
+  } catch {
+    // Ignore storage read errors
+  }
+  return null;
+}
+
+let connection: StoredConnection | null = loadInitialConnection();
 
 export function currentEngineUrl() {
   return connection?.origin ?? "";
@@ -8,6 +39,12 @@ export function currentEngineUrl() {
 
 export function disconnectEngine() {
   connection = null;
+  try {
+    sessionStorage.removeItem(SESSION_CONN_KEY);
+    localStorage.removeItem(ORIGIN_STORAGE_KEY);
+  } catch {
+    // Ignore storage cleanup errors
+  }
 }
 
 export async function connectEngine(value: string, token: string, save: boolean) {
@@ -35,7 +72,19 @@ export async function connectEngine(value: string, token: string, save: boolean)
   }
   const status = (await response.json()) as EngineStatus;
   if (status.bridgeMode !== "direct") throw new Error("O endereço precisa apontar diretamente para o servidor Python.");
-  if (save) connection = { origin: url.origin, token: nextToken };
+  if (save) {
+    connection = { origin: url.origin, token: nextToken };
+    try {
+      sessionStorage.setItem(SESSION_CONN_KEY, JSON.stringify(connection));
+      if (!nextToken) {
+        localStorage.setItem(ORIGIN_STORAGE_KEY, url.origin);
+      } else {
+        localStorage.removeItem(ORIGIN_STORAGE_KEY);
+      }
+    } catch {
+      // Ignore storage write errors
+    }
+  }
   return status;
 }
 

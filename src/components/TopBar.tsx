@@ -1,10 +1,11 @@
-export type AppTab = "studio" | "gallery" | "motor";
+export type AppTab = "studio" | "queue" | "gallery" | "appearance" | "motor";
 
 interface TopBarProps {
   activeTab: AppTab;
   onSelectTab: (tab: AppTab) => void;
   bridgeMode: "local" | "remote" | "direct";
   engineName: string;
+  activeQueueCount: number;
 }
 
 export function TopBar({
@@ -12,10 +13,13 @@ export function TopBar({
   onSelectTab,
   bridgeMode,
   engineName,
+  activeQueueCount,
 }: TopBarProps) {
   const navItems: Array<{ id: AppTab; label: string }> = [
     { id: "studio", label: "Estúdio" },
+    { id: "queue", label: activeQueueCount > 0 ? `Filas (${activeQueueCount})` : "Filas" },
     { id: "gallery", label: "Galeria" },
+    { id: "appearance", label: "Aparência" },
     { id: "motor", label: "Motor Python" },
   ];
 
@@ -29,19 +33,20 @@ export function TopBar({
           : "Conectar GPU";
 
   return (
-    <header className="border-b border-neutral-200 dark:border-[#232732] bg-white dark:bg-[#12141A]">
+    <header className="border-b h3-header sticky top-0 z-30">
       <div className="max-w-[1440px] mx-auto px-6 min-h-16 flex flex-wrap sm:flex-nowrap items-center justify-between gap-x-4 gap-y-1 py-2">
         <button
           type="button"
           onClick={() => onSelectTab("studio")}
-          className="font-display text-lg font-semibold tracking-tight text-neutral-900 dark:text-[#F1F3F6] whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-[#5B7CFA] rounded-sm"
+          className="font-display text-lg font-semibold tracking-tight whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-4 rounded-sm"
+          style={{ color: "var(--h3-text)" }}
         >
           H3 Studio
         </button>
 
         <nav
           aria-label="Navegação principal"
-          className="order-last sm:order-none w-full sm:w-auto flex items-center gap-6 md:gap-8 overflow-x-auto"
+          className="order-last sm:order-none w-full sm:w-auto flex items-center gap-5 md:gap-7 overflow-x-auto"
         >
           {navItems.map((item) => {
             const isActive = activeTab === item.id;
@@ -50,17 +55,17 @@ export function TopBar({
                 key={item.id}
                 type="button"
                 onClick={() => onSelectTab(item.id)}
-                className={`relative py-2 text-sm font-medium whitespace-nowrap shrink-0 cursor-pointer transition-colors duration-150 focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-[#5B7CFA] rounded-sm ${
-                  isActive
-                    ? "text-neutral-950 dark:text-white"
-                    : "text-neutral-500 hover:text-neutral-900 dark:text-[#949BA8] dark:hover:text-[#E8EBEF]"
-                }`}
+                className="relative py-2 text-sm font-medium whitespace-nowrap shrink-0 cursor-pointer transition-colors duration-150 focus-visible:outline-2 focus-visible:outline-offset-4 rounded-sm tabular-nums"
+                style={{
+                  color: isActive ? "var(--h3-text)" : "var(--h3-text-muted)",
+                }}
               >
                 {item.label}
                 {isActive && (
                   <span
                     aria-hidden="true"
-                    className="absolute inset-x-0 bottom-0 h-0.5 bg-[#5B7CFA] rounded-full"
+                    className="absolute inset-x-0 bottom-0 h-0.5 rounded-full"
+                    style={{ backgroundColor: "var(--h3-accent)" }}
                   />
                 )}
               </button>
@@ -72,7 +77,7 @@ export function TopBar({
           <button
             type="button"
             onClick={() => onSelectTab("motor")}
-            className="px-4 py-2 text-xs font-semibold rounded-lg bg-[#5B7CFA] text-white hover:bg-[#4A6BE8] transition-colors duration-150 whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5B7CFA]"
+            className="px-4 py-2 text-xs font-semibold rounded-lg h3-accent-btn transition-all duration-150 whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2"
           >
             {actionLabel}
           </button>

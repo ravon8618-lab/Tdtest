@@ -6,10 +6,25 @@
     --font-display: "Plus Jakarta Sans", system-ui, -apple-system, sans-serif;
     --font-sans: "DM Sans", system-ui, -apple-system, sans-serif;
     --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+
+    --h3-bg: #0E1014;
+    --h3-surface: #161920;
+    --h3-surface-alt: #101218;
+    --h3-header-bg: #12141A;
+    --h3-border: #232732;
+    --h3-text: #E8EBEF;
+    --h3-text-muted: #949BA8;
+    --h3-accent: #5B7CFA;
+    --h3-accent-text: #FFFFFF;
+    --h3-progress-track: #232732;
+    --h3-progress-fill: #5B7CFA;
+    --h3-screen-zoom: 1;
   }
 
   html {
     font-family: var(--font-sans);
+    background-color: var(--h3-bg);
+    color: var(--h3-text);
   }
 
   h1, h2, h3, h4, .font-display {
@@ -24,6 +39,96 @@
   .tabular-nums {
     font-variant-numeric: tabular-nums;
   }
+}
+
+.h3-page {
+  min-height: calc(100vh / var(--h3-screen-zoom, 1));
+  background-color: var(--h3-bg);
+  color: var(--h3-text);
+}
+
+:root[data-h3-surface="glass"] .h3-page {
+  background-image:
+    radial-gradient(60rem 36rem at 12% 0%, color-mix(in srgb, var(--h3-accent) 18%, transparent), transparent 65%),
+    radial-gradient(50rem 32rem at 92% 14%, color-mix(in srgb, var(--h3-progress-fill) 14%, transparent), transparent 70%);
+}
+
+:root[data-h3-surface="glossy"] .h3-page {
+  background-image:
+    radial-gradient(70rem 30rem at 50% -10%, color-mix(in srgb, var(--h3-accent) 14%, transparent), transparent 68%);
+}
+
+.h3-header {
+  background-color: var(--h3-header-bg);
+  border-color: var(--h3-border);
+}
+
+:root[data-h3-surface="glass"] .h3-header {
+  background-color: color-mix(in srgb, var(--h3-header-bg) 76%, transparent);
+  backdrop-filter: blur(18px) saturate(140%);
+}
+
+:root[data-h3-surface="glossy"] .h3-header {
+  background-image: linear-gradient(180deg, rgba(255, 255, 255, 0.06), transparent 65%);
+}
+
+.h3-card {
+  background-color: var(--h3-surface);
+  border-color: var(--h3-border);
+  color: var(--h3-text);
+}
+
+:root[data-h3-surface="glass"] .h3-card {
+  background-color: color-mix(in srgb, var(--h3-surface) 72%, transparent);
+  backdrop-filter: blur(18px) saturate(135%);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08);
+}
+
+:root[data-h3-surface="glossy"] .h3-card {
+  background-image: linear-gradient(160deg, rgba(255, 255, 255, 0.07) 0%, rgba(255, 255, 255, 0.015) 38%, transparent 100%);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.14), 0 8px 24px -16px rgba(0, 0, 0, 0.55);
+}
+
+.h3-surface-alt {
+  background-color: var(--h3-surface-alt);
+  border-color: var(--h3-border);
+}
+
+:root[data-h3-surface="glass"] .h3-surface-alt {
+  background-color: color-mix(in srgb, var(--h3-surface-alt) 68%, transparent);
+}
+
+.h3-input {
+  background-color: var(--h3-surface-alt);
+  border-color: var(--h3-border);
+  color: var(--h3-text);
+}
+
+.h3-input::placeholder {
+  color: var(--h3-text-muted);
+  opacity: 0.72;
+}
+
+.h3-input:focus {
+  outline: 2px solid var(--h3-accent);
+  outline-offset: -1px;
+}
+
+.h3-accent-btn {
+  background-color: var(--h3-accent);
+  color: var(--h3-accent-text);
+}
+
+.h3-accent-btn:hover:not(:disabled) {
+  filter: brightness(1.08);
+}
+
+.h3-progress-track {
+  background-color: var(--h3-progress-track);
+}
+
+.h3-progress-fill {
+  background-color: var(--h3-progress-fill);
 }
 
 @media (prefers-reduced-motion: reduce) {
