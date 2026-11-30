@@ -2579,16 +2579,130 @@ class Wan2GPH3Engine:
             if "audio_vae_file" in model_def and custom_avae.is_file():
                 model_def["audio_vae_file"] = "MiniMax-H3/minimax_h3_audio_vae_fp32.safetensors"
 
+            def _weight_norm_specs(module):
+                specs = {}
+                for mod_name, sub in module.named_modules():
+                    p = getattr(sub, "parametrizations", None)
+                    if p is not None and "weight" in p:
+                        wn = p["weight"]
+                        dim = getattr(wn[0], "dim", 0)
+                        orig0 = getattr(wn, "original0", None)
+                        shape0 = tuple(orig0.shape) if orig0 is not None else None
+                        specs[mod_name] = (dim, shape0)
+                return specs
+
+            def _split_weight_norm(w, dim, shape0):
+                if dim is None:
+                    g = torch.linalg.vector_norm(w.float()).to(w.dtype)
+                else:
+                    dims = tuple(i for i in range(w.ndim) if i != dim)
+                    g = torch.linalg.vector_norm(w.float(), dim=dims, keepdim=True).to(w.dtype)
+                if shape0 is not None and tuple(g.shape) != shape0:
+                    for cand_dim in range(w.ndim):
+                        if shape0[cand_dim] == w.shape[cand_dim]:
+                            cand_dims = tuple(i for i in range(w.ndim) if i != cand_dim)
+                            cand_g = torch.linalg.vector_norm(w.float(), dim=cand_dims, keepdim=True).to(w.dtype)
+                            if tuple(cand_g.shape) == shape0:
+                                g = cand_g
+                                break
+                    else:
+                        g = g.reshape(shape0)
+                return g, w
+
+            def _maybe_convert_avae_file(module, path_val):
+                from safetensors import safe_open
+                from safetensors.torch import load_file, save_file
+
+                p = Path(path_val)
+                if not p.is_file() or p.suffix.lower() != ".safetensors":
+                    return path_val
+                specs = _weight_norm_specs(module)
+                if not specs:
+                    return path_val
+                with safe_open(str(p), framework="pt", device="cpu") as f:
+                    keys = set(f.keys())
+                needs = [m for m in specs if f"{m}.parametrizations.weight.original0" not in keys and f"{m}.weight" in keys]
+                if not needs:
+                    return path_val
+                out_path = self.models_dir / "MiniMax-H3-audio_vae_fp32.wan2gp.safetensors"
+                if out_path.is_file():
+                    with safe_open(str(out_path), framework="pt", device="cpu") as f:
+                        if all(f"{m}.parametrizations.weight.original0" in f.keys() for m in needs):
+                            return str(out_path)
+                print("[Wan2GP] Convertendo Audio VAE (weight_norm) para formato Wan2GP...", flush=True)
+                sd = load_file(str(p), device="cpu")
+                for mod_name in needs:
+                    dim, shape0 = specs[mod_name]
+                    w = sd.pop(f"{mod_name}.weight")
+                    g, v = _split_weight_norm(w, dim, shape0)
+                    sd[f"{mod_name}.parametrizations.weight.original0"] = g
+                    sd[f"{mod_name}.parametrizations.weight.original1"] = v
+                tmp_path = str(out_path) + ".tmp"
+                save_file(sd, tmp_path)
+                os.replace(tmp_path, str(out_path))
+                return str(out_path)
+
+            def _convert_avae_arg(module, arg):
+                if isinstance(arg, (str, Path)):
+                    res = _maybe_convert_avae_file(module, arg)
+                    return Path(res) if isinstance(arg, Path) else res
+                if isinstance(arg, list):
+                    return [_convert_avae_arg(module, item) for item in arg]
+                if isinstance(arg, tuple):
+                    return tuple(_convert_avae_arg(module, item) for item in arg)
+                return arg
+
+            orig_load_sd = torch.nn.Module.load_state_dict
+
+            def _patched_load_sd(self_m, state_dict, *args, **kwargs):
+                specs = _weight_norm_specs(self_m)
+                if specs and isinstance(state_dict, dict):
+                    needs = [m for m in specs if f"{m}.parametrizations.weight.original0" not in state_dict and f"{m}.weight" in state_dict]
+                    if needs:
+                        state_dict = dict(state_dict)
+                        for mod_name in needs:
+                            dim, shape0 = specs[mod_name]
+                            w = state_dict.pop(f"{mod_name}.weight")
+                            g, v = _split_weight_norm(w, dim, shape0)
+                            state_dict[f"{mod_name}.parametrizations.weight.original0"] = g
+                            state_dict[f"{mod_name}.parametrizations.weight.original1"] = v
+                return orig_load_sd(self_m, state_dict, *args, **kwargs)
+
+            offload_originals = {}
+            for fn_name in ("fast_load_transformers_model", "load_model_data", "load_transformers_model"):
+                orig_fn = getattr(offload, fn_name, None)
+                if callable(orig_fn):
+                    offload_originals[fn_name] = orig_fn
+
+                    def _make_offload_wrapper(base_fn):
+                        def _wrapped(*args, **kwargs):
+                            mod = next((a for a in args if isinstance(a, torch.nn.Module)), None)
+                            if mod is None:
+                                mod = next((v for v in kwargs.values() if isinstance(v, torch.nn.Module)), None)
+                            if mod is not None and _weight_norm_specs(mod):
+                                args = tuple(_convert_avae_arg(mod, a) for a in args)
+                                kwargs = {k: _convert_avae_arg(mod, v) for k, v in kwargs.items()}
+                            return base_fn(*args, **kwargs)
+                        return _wrapped
+
+                    setattr(offload, fn_name, _make_offload_wrapper(orig_fn))
+
             print(f"[Wan2GP] Carregando {ckpt_path.name} ({model_type}) + {Path(te_path).name}...", flush=True)
-            pipeline, _ = family_handler.load_model(
-                model_filename=[str(ckpt_path)],
-                model_type=model_type,
-                base_model_type=model_type,
-                model_def=model_def,
-                dtype=torch.bfloat16,
-                VAE_dtype=torch.float32,
-                text_encoder_filename=te_path,
-            )
+            torch.nn.Module.load_state_dict = _patched_load_sd
+            try:
+                pipeline, _ = family_handler.load_model(
+                    model_filename=[str(ckpt_path)],
+                    model_type=model_type,
+                    base_model_type=model_type,
+                    model_def=model_def,
+                    dtype=torch.bfloat16,
+                    VAE_dtype=torch.float32,
+                    text_encoder_filename=te_path,
+                )
+            finally:
+                torch.nn.Module.load_state_dict = orig_load_sd
+                for fn_name, orig_fn in offload_originals.items():
+                    setattr(offload, fn_name, orig_fn)
             transformer = pipeline.transformer
             transformer.cache = None
 
